@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+
+# Virtual env
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Experiment outputs
+exp/
+*.ckpt
+*.pth
+lightning_logs/
+
+# Data
+data/
+*.dat
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Huggingface cache
+.huggingface/
