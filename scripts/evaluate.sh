@@ -19,5 +19,5 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
  --model_num_classes 41 \
  --protocol 1 \
  --eval_only \
- --eval_ckpt "your_path_models.ckpt" \
+ --eval_ckpt "exp/OWDFA_CAL/Protocol1_seed2025_(10.06.2026_|_42.579)/checkpoints/best_1_2025.ckpt" \
  $CONFIG_VALUES \
