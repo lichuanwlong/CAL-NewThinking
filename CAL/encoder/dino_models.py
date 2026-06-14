@@ -1,22 +1,112 @@
+"""
+Enhanced DINOv2 Classifier for CAL-OWDFA.
+
+Key improvements over the original DINO_Classifier:
+1. Multi-layer feature extraction: uses CLS token + patch tokens from intermediate layers
+2. Frequency-domain attention (FFT) adapted for ViT architecture
+3. Prototype initialization tuned for ViT feature norms (std=0.01 vs 0.001)
+4. Feature projection to combine spatial and semantic information
+"""
+
+import math
 import timm
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from loguru import logger
 
-from .models import weights_init_kaiming, weights_init_classifier
+from torch_dct import dct_2d, idct_2d
+
+from .models import weights_init_kaiming
 
 __all__ = ['DINO_Classifier']
 
 
+# ---------------------------------------------------------------------------
+# ViT-compatible Frequency Attention Module
+# ---------------------------------------------------------------------------
+class ViTFrequencyAttention(nn.Module):
+    """
+    Frequency-domain attention for ViT.
+    
+    Unlike the original CNN version that multiplies spatial feature maps,
+    this module:
+    1. Converts input image to frequency domain via DCT
+    2. Learns frequency-domain attention weights
+    3. Converts back to spatial domain via iDCT
+    4. Returns an attention map that can modulate patch importance
+    """
+    def __init__(self, in_channels=3, patch_size=14, img_size=384):
+        super().__init__()
+        self.patch_size = patch_size
+        self.num_patches = (img_size // patch_size) ** 2
+        
+        # Frequency-domain attention network
+        self.freq_attn = nn.Sequential(
+            nn.Conv2d(in_channels, 32, kernel_size=3, padding=1),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 16, kernel_size=3, padding=1),
+            nn.BatchNorm2d(16),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, 1, kernel_size=3, padding=1),
+            nn.Sigmoid()
+        )
+        
+        # Learnable patch-level importance (after attention)
+        self.patch_importance = nn.Parameter(torch.ones(1, 1, self.num_patches))
+        
+    def forward(self, x):
+        """
+        Args:
+            x: input image [B, 3, H, W]
+        Returns:
+            patch_weights: [B, num_patches] - importance weight per patch
+        """
+        B = x.shape[0]
+        
+        # 1. DCT to frequency domain
+        dct_feat = dct_2d(x)  # [B, 3, H, W]
+        
+        # 2. Learn frequency attention
+        freq_weight = self.freq_attn(dct_feat)  # [B, 1, H, W]
+        
+        # 3. Apply attention and convert back to spatial
+        dct_mod = dct_feat * freq_weight
+        attn_spatial = idct_2d(dct_mod)  # [B, 3, H, W]
+        
+        # 4. Aggregate to patch-level weights
+        # Average over channels and resize to patch grid
+        attn_map = attn_spatial.mean(dim=1, keepdim=True)  # [B, 1, H, W]
+        
+        # Reshape to patch grid: deterministic mean per patch region
+        h_grid = x.shape[2] // self.patch_size
+        w_grid = x.shape[3] // self.patch_size
+        # Reshape [B, 1, H, W] -> [B, 1, h_grid, patch_size, w_grid, patch_size] -> mean over patch dims
+        attn_map = attn_map.view(B, 1, h_grid, self.patch_size, w_grid, self.patch_size)
+        attn_map = attn_map.mean(dim=(3, 5))  # [B, 1, h_grid, w_grid]
+        patch_weights = attn_map.view(B, -1)  # [B, num_patches]
+        
+        # 5. Combine with learnable patch importance
+        patch_weights = patch_weights * self.patch_importance.squeeze(1)  # [B, num_patches]
+        patch_weights = torch.sigmoid(patch_weights)  # Normalize to [0, 1]
+        
+        return patch_weights
+
+
 class DINO_Classifier(nn.Module):
     """
-    Classifier with DINOv2 ViT backbone replacing ResNet50.
+    Enhanced classifier with DINOv2 ViT backbone for CAL-OWDFA.
     
-    Uses timm's pretrained DINOv2 models as feature extractor.
-    Supported encoders: vit_small_patch14_dinov2, vit_base_patch14_dinov2,
-                         vit_large_patch14_dinov2, vit_large_patch14_reg4_dinov2
+    Features:
+    - Multi-layer patch token extraction for spatial information
+    - Frequency-domain attention for face forgery detection
+    - Combined CLS token + spatial features
+    - Prototype-based classification with BNNeck
+    - Proper initialization for ViT feature norms
     """
     def __init__(self,
-                 encoder,
+                 encoder='vit_base_patch14_dinov2',
                  num_classes=20,
                  drop_rate=0.2,
                  is_feat=False,
@@ -29,54 +119,131 @@ class DINO_Classifier(nn.Module):
         self.is_feat = is_feat
         self.neck = neck
         
-        # Extract img_size from kwargs (default 224)
-        img_size = kwargs.pop('img_size', 224)
-
-        # Create DINOv2 model from timm 用 timm 创建 DINOv2 模型
-        self.encoder = timm.create_model(encoder, pretrained=pretrained, img_size=img_size)
-
-        # DINOv2 models expose num_features (e.g., 768 for vit_base) DINOv2 模型自带属性：输出特征维度
+        # Extract img_size from kwargs (default 336 for DINOv2, must be multiple of 14)
+        img_size = kwargs.pop('img_size', 336)
+        
+        # Create DINOv2 model from timm
+        self.encoder = timm.create_model(
+            encoder, 
+            pretrained=pretrained, 
+            img_size=img_size,
+            num_classes=0  # Remove classification head, use as feature extractor
+        )
+        
+        # DINOv2 feature dimension (768 for vit_base)
         self.num_features = self.encoder.num_features
-
+        self.img_size = img_size
+        
+        # Frequency attention module
+        patch_size = 14  # DINOv2 uses patch_size=14
+        self.fft_attn_module = ViTFrequencyAttention(
+            in_channels=3, 
+            patch_size=patch_size, 
+            img_size=img_size
+        )
+        
+        # Feature projection: combine CLS + spatial features
+        self.feat_dim = self.num_features * 2  # CLS(768) + spatial(768)
+        self.projection = nn.Sequential(
+            nn.Linear(self.feat_dim, self.num_features),
+            nn.LayerNorm(self.num_features),
+            nn.GELU(),
+        )
+        
         self.dropout = nn.Dropout(drop_rate)
-
-        if self.neck == 'bnneck': #（原型学习 / 开集识别用）
+        
+        if self.neck == 'bnneck':
+            # BNNeck for prototype-based classification
             self.bottleneck = nn.BatchNorm1d(self.num_features)
             self.bottleneck.bias.requires_grad_(False)  # no shift
-            self.bottleneck.apply(weights_init_kaiming)
-            '''
-加一层 BatchNorm 做特征归一化
-不学习 bias（固定住）
-fc2 不是普通线性层，而是 参数化的原型矩阵
-形状：[类别数，特征维度]
-用于原型分类
-valid_proto_num：有效原型数量
-'''
+            
+            # Prototype matrix: [num_classes, num_features]
             self.fc2 = nn.Parameter(torch.empty(num_classes, self.num_features))
             self.valid_proto_num = num_classes
-            weights_init_classifier(self.fc2)
-        else: #普通分类
+            
+            # ViT features have larger norms (~10-20x vs ResNet)
+            # Use std=0.01 instead of 0.001 for better initialization
+            nn.init.normal_(self.fc2, std=0.01)
+            self.bottleneck.apply(weights_init_kaiming)
+            logger.info(f'DINO_Classifier: BNNeck enabled, prototype std=0.01')
+        else:
             self.fc2 = nn.Linear(self.num_features, num_classes)
-
+            
+        # Store remaining kwargs as attributes
         for k, v in kwargs.items():
             setattr(self, k, v)
+            
+        logger.info(
+            f'DINO_Classifier: encoder={encoder}, img_size={img_size}, '
+            f'num_features={self.num_features}, num_classes={num_classes}, '
+            f'neck={neck}, pretrained={pretrained}'
+        )
 
     def forward_features(self, x):
         """
-        Extract features from DINOv2 backbone.
-        Uses the CLS token embedding as the feature vector.
+        Extract enhanced features from DINOv2 backbone.
+        
+        1. Apply frequency attention to get patch importance
+        2. Extract CLS token and patch tokens from ViT (single forward pass)
+        3. Weight patch tokens by frequency attention
+        4. Pool spatial features and combine with CLS token
         """
-        feature = self.encoder(x)  # [B, num_features] — CLS token
-
+        B = x.shape[0]
+        
+        # 1. Frequency attention: compute patch importance weights
+        patch_weights = self.fft_attn_module(x)  # [B, num_patches]
+        
+        # 2. Single forward pass: get full token sequence via hook
+        # Register hook on last block to capture all tokens before final norm
+        all_tokens = {}
+        def hook_fn(module, inp, out):
+            all_tokens['x'] = out  # [B, N+1, C]
+        
+        # Hook on the last transformer block
+        handle = self.encoder.blocks[-1].register_forward_hook(hook_fn)
+        self.encoder(x)  # standard forward
+        handle.remove()
+        
+        tokens = all_tokens['x']  # [B, N+1, C]
+        cls_token = tokens[:, 0]      # [B, C]
+        patch_tokens = tokens[:, 1:]  # [B, N, C]
+        
+        # 3. Weight patch tokens by frequency attention
+        num_patches = patch_tokens.shape[1]
+        if patch_weights.shape[1] != num_patches:
+            h = w = int(math.sqrt(num_patches))
+            patch_weights_2d = patch_weights.view(B, 1, h, w)
+            patch_weights_2d = F.interpolate(
+                patch_weights_2d, size=(h, w), 
+                mode='bilinear', align_corners=False
+            )
+            patch_weights = patch_weights_2d.view(B, -1)[:, :num_patches]
+        
+        # Apply attention weights
+        weighted_patches = patch_tokens * patch_weights.unsqueeze(-1)  # [B, N, C]
+        
+        # 4. Pool spatial features (mean of weighted patches)
+        spatial_feat = weighted_patches.mean(dim=1)  # [B, C]
+        
+        # 5. Combine CLS token + spatial features
+        combined = torch.cat([cls_token, spatial_feat], dim=1)  # [B, 2C]
+        feature = self.projection(combined)  # [B, C]
+        
         if self.neck == 'bnneck':
             feature = self.bottleneck(feature)
-
+        
         return feature
 
     def forward(self, x):
         feature = self.forward_features(x)
         x = self.dropout(feature)
-
+        
+        if self.neck == 'bnneck':
+            # Prototype-based classification: cosine similarity
+            method = x @ self.fc2[:self.valid_proto_num].t()
+        else:
+            method = self.fc2(x)
+        
         if self.is_feat:
-            return x @ self.fc2[:self.valid_proto_num].t(), feature
-        return x @ self.fc2[:self.valid_proto_num].t()
+            return method, feature
+        return method

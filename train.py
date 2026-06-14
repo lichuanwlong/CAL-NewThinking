@@ -94,6 +94,9 @@ def main():
     parser.add_argument("--scheduler_name", type=str, default="StepLR", help="Learning rate scheduler type")
     parser.add_argument("--scheduler_step_size", type=int, default=10, help="Step size for StepLR scheduler")
     parser.add_argument("--scheduler_gamma", type=float, default=0.05, help="Decay factor for learning rate scheduler")
+    parser.add_argument("--scheduler_T_max", type=int, default=50, help="T_max for CosineAnnealingLR")
+    parser.add_argument("--scheduler_eta_min", type=float, default=1e-6, help="eta_min for CosineAnnealingLR")
+    parser.add_argument("--scheduler_warmup_epochs", type=int, default=0, help="Warmup epochs before scheduler kicks in")
 
     # Experiment & logging
     parser.add_argument("--exp_root", type=str, default="exp", help="Root directory for all experiments")

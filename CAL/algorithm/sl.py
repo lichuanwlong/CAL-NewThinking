@@ -1,3 +1,4 @@
+import torch
 import torch.nn.functional as F
 import lightning.pytorch as pl
 
@@ -29,10 +30,30 @@ class SLModel(pl.LightningModule):
 
         if self.args.scheduler.name == "None":
             return optimizer
-        else:
-            scheduler = schedulers.__dict__[self.args.scheduler.name](
-                optimizer, **vars(self.args.scheduler.params))
+        
+        # Create main scheduler
+        base_scheduler = schedulers.__dict__[self.args.scheduler.name](
+            optimizer, **vars(self.args.scheduler.params))
+        
+        # Add warmup wrapper if specified
+        warmup_epochs = getattr(self.args, 'scheduler_warmup_epochs', 0)
+        if warmup_epochs > 0:
+            # Create a combined warmup + main scheduler
+            milestones = [warmup_epochs]
+            schedulers_list = [
+                torch.optim.lr_scheduler.LinearLR(
+                    optimizer, start_factor=0.1, end_factor=1.0, 
+                    total_iters=warmup_epochs
+                ),
+                base_scheduler
+            ]
+            scheduler = torch.optim.lr_scheduler.SequentialLR(
+                optimizer, schedulers_list, milestones=milestones
+            )
+            logger.info(f'Warmup scheduler: {warmup_epochs} epochs linear warmup + {self.args.scheduler.name}')
             return [optimizer], [scheduler]
+        
+        return [optimizer], [base_scheduler]
 
     def training_step(self, batch, batch_idx):
         pass
