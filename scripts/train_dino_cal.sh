@@ -40,10 +40,10 @@ CUDA_VISIBLE_DEVICES=2 python train.py \
  --exp_name DINO_CAL_Protocol1_seed2025 \
  --teacher_temp 0.1 \
  --student_temp 1.0 \
- --ccr_weight 0.2 \
+ --ccr_weight 0.10 \
  --seed 2025 \
  --pseudo_epohcs 5 \
- --gamma 0.9 \
+ --gamma 0.7 \
  --model_num_classes 41 \
  --protocol 1 \
  --optimizer_name AdamW \
@@ -72,10 +72,10 @@ CUDA_VISIBLE_DEVICES=2 python train.py \
  --exp_name DINO_CAL_Protocol2_seed2025 \
  --teacher_temp 0.1 \
  --student_temp 1.0 \
- --ccr_weight 0.2 \
+ --ccr_weight 0.10 \
  --seed 2025 \
  --pseudo_epohcs 5 \
- --gamma 0.9 \
+ --gamma 0.7 \
  --model_num_classes 41 \
  --protocol 2 \
  --optimizer_name AdamW \
@@ -104,10 +104,10 @@ CUDA_VISIBLE_DEVICES=2 python train.py \
  --exp_name DINO_CAL_Protocol3_seed2025 \
  --teacher_temp 0.1 \
  --student_temp 1.0 \
- --ccr_weight 0.2 \
+ --ccr_weight 0.10 \
  --seed 2025 \
  --pseudo_epohcs 5 \
- --gamma 0.9 \
+ --gamma 0.7 \
  --model_num_classes 41 \
  --protocol 3 \
  --optimizer_name AdamW \

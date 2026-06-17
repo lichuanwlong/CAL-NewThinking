@@ -165,7 +165,15 @@ class DINO_Classifier(nn.Module):
             # Use std=0.01 instead of 0.001 for better initialization
             nn.init.normal_(self.fc2, std=0.01)
             self.bottleneck.apply(weights_init_kaiming)
-            logger.info(f'DINO_Classifier: BNNeck enabled, prototype std=0.01')
+            
+            # --- FIX: L2 normalize prototypes at init for stable cosine similarity ---
+            with torch.no_grad():
+                self.fc2.data = F.normalize(self.fc2.data, p=2, dim=1)
+            
+            # --- FIX: Learnable temperature to control confidence scale ---
+            self.logit_scale = nn.Parameter(torch.ones(1) * 10.0)  # init=10, will be learned
+            
+            logger.info(f'DINO_Classifier: BNNeck enabled, prototype std=0.01 + L2 norm + logit_scale')
         else:
             self.fc2 = nn.Linear(self.num_features, num_classes)
             
@@ -231,6 +239,10 @@ class DINO_Classifier(nn.Module):
         
         if self.neck == 'bnneck':
             feature = self.bottleneck(feature)
+            # --- FIX: L2 normalize features for stable cosine similarity ---
+            # This is CRITICAL for ViT because feature norms are much larger than ResNet
+            # Without this, cosine similarity is uniformly high → novel classes misclassified as known
+            feature = F.normalize(feature, p=2, dim=1)
         
         return feature
 
@@ -239,8 +251,10 @@ class DINO_Classifier(nn.Module):
         x = self.dropout(feature)
         
         if self.neck == 'bnneck':
-            # Prototype-based classification: cosine similarity
-            method = x @ self.fc2[:self.valid_proto_num].t()
+            # --- FIX: L2 normalize prototypes + scale logits ---
+            protos = self.fc2[:self.valid_proto_num]
+            protos = F.normalize(protos, p=2, dim=1)  # Keep prototypes on unit sphere
+            method = self.logit_scale.clamp(min=0.01, max=100.0) * (x @ protos.t())
         else:
             method = self.fc2(x)
         
