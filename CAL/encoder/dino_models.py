@@ -171,9 +171,11 @@ class DINO_Classifier(nn.Module):
                 self.fc2.data = F.normalize(self.fc2.data, p=2, dim=1)
             
             # --- FIX: Learnable temperature to control confidence scale ---
-            self.logit_scale = nn.Parameter(torch.ones(1) * 10.0)  # init=10, will be learned
+            # V1.1: logit_scale=10.0 → too high → overconfident → novel ACC drops
+            # V1.3: logit_scale=3.0 → lower confidence → more uncertainty → better novel detection
+            self.logit_scale = nn.Parameter(torch.ones(1) * 3.0)  # init=3.0, will be learned
             
-            logger.info(f'DINO_Classifier: BNNeck enabled, prototype std=0.01 + L2 norm + logit_scale')
+            logger.info(f'DINO_Classifier V1.3: BNNeck enabled, prototype std=0.01 + L2 norm + logit_scale=3.0')
         else:
             self.fc2 = nn.Linear(self.num_features, num_classes)
             
