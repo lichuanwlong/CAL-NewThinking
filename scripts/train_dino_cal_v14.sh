@@ -1,15 +1,16 @@
 #!/bin/bash
 # =============================================================================
-# DINOv2 + CAL Training Script - V1.3 (Novel Class Boost)
+# DINOv2 + CAL Training Script - V1.4 (Freeze + Differential LR + Early Pseudo)
 # 
-# V1.3 changes from V1.1:
-# 1. logit_scale 10.0→3.0 → lower confidence → higher uncertainty → better novel detection
-# 2. gamma 0.7→0.85 → more selective for known samples → more samples go to novel pool
-# 3. ccr_weight 0.10→0.20 → more consistency regularization → prevent known overfitting
-# 4. teacher_temp 0.1→0.15 → softer teacher distribution → less overconfident
-# 5. pseudo_epohcs 5→10 → more epochs for pseudo-label learning
-# 
-# V1.1 (COMMENTED): gamma=0.7, ccr_weight=0.10, teacher_temp=0.1, pseudo_epohcs=5
+# V1.4 changes from V1.3:
+# 1. Freeze first 8 ViT blocks (preserve pretrained features)
+# 2. Differential LR: backbone 1e-5, head 5e-5
+# 3. pseudo_epohcs 10→2 (start novel class learning much earlier)
+# 4. gamma 0.85→0.80 (slightly less strict for known class selection)
+# 5. ccr_weight 0.20→0.15 (slightly less consistency constraint)
+#
+# V1.3 (COMMENTED): logit_scale=3, gamma=0.85, ccr_weight=0.20, pseudo_epohcs=10
+# Problem: acr_loss=0 for first 10 epochs → novel ACC drops from 50%→36%
 # =============================================================================
 
 source ~/miniconda3/etc/profile.d/conda.sh
@@ -27,7 +28,7 @@ print(f'--predictor_path={predictor_path}')
 # =============================================================================
 # Protocol 1: Cross-manipulation
 # =============================================================================
-echo "===== Protocol 1: DINOv2 + CAL V1.3 ====="
+echo "===== Protocol 1: DINOv2 + CAL V1.4 ====="
 CUDA_VISIBLE_DEVICES=0 python train.py \
  --model_name DINO_Classifier \
  --model_encoder vit_base_patch14_dinov2 \
@@ -38,13 +39,13 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
  --epochs 50 \
  --exp_root exp \
  --runner_name OWDFA_CAL \
- --exp_name DINO_CAL_V13_Protocol1_seed2025 \
+ --exp_name DINO_CAL_V14_Protocol1_seed2025 \
  --teacher_temp 0.15 \
  --student_temp 1.0 \
- --ccr_weight 0.20 \
+ --ccr_weight 0.15 \
  --seed 2025 \
- --pseudo_epohcs 10 \
- --gamma 0.85 \
+ --pseudo_epohcs 2 \
+ --gamma 0.80 \
  --model_num_classes 41 \
  --protocol 1 \
  --optimizer_name AdamW \
@@ -59,7 +60,7 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
 # =============================================================================
 # Protocol 2: Cross-dataset
 # =============================================================================
-echo "===== Protocol 2: DINOv2 + CAL V1.3 ====="
+echo "===== Protocol 2: DINOv2 + CAL V1.4 ====="
 CUDA_VISIBLE_DEVICES=0 python train.py \
  --model_name DINO_Classifier \
  --model_encoder vit_base_patch14_dinov2 \
@@ -70,13 +71,13 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
  --epochs 50 \
  --exp_root exp \
  --runner_name OWDFA_CAL \
- --exp_name DINO_CAL_V13_Protocol2_seed2025 \
+ --exp_name DINO_CAL_V14_Protocol2_seed2025 \
  --teacher_temp 0.15 \
  --student_temp 1.0 \
- --ccr_weight 0.20 \
+ --ccr_weight 0.15 \
  --seed 2025 \
- --pseudo_epohcs 10 \
- --gamma 0.85 \
+ --pseudo_epohcs 2 \
+ --gamma 0.80 \
  --model_num_classes 41 \
  --protocol 2 \
  --optimizer_name AdamW \
@@ -91,7 +92,7 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
 # =============================================================================
 # Protocol 3: Cross-manipulation + Cross-dataset
 # =============================================================================
-echo "===== Protocol 3: DINOv2 + CAL V1.3 ====="
+echo "===== Protocol 3: DINOv2 + CAL V1.4 ====="
 CUDA_VISIBLE_DEVICES=0 python train.py \
  --model_name DINO_Classifier \
  --model_encoder vit_base_patch14_dinov2 \
@@ -102,13 +103,13 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
  --epochs 50 \
  --exp_root exp \
  --runner_name OWDFA_CAL \
- --exp_name DINO_CAL_V13_Protocol3_seed2025 \
+ --exp_name DINO_CAL_V14_Protocol3_seed2025 \
  --teacher_temp 0.15 \
  --student_temp 1.0 \
- --ccr_weight 0.20 \
+ --ccr_weight 0.15 \
  --seed 2025 \
- --pseudo_epohcs 10 \
- --gamma 0.85 \
+ --pseudo_epohcs 2 \
+ --gamma 0.80 \
  --model_num_classes 41 \
  --protocol 3 \
  --optimizer_name AdamW \
@@ -120,4 +121,4 @@ CUDA_VISIBLE_DEVICES=0 python train.py \
  --scheduler_warmup_epochs 5 \
  $CONFIG_VALUES
 
-echo "===== All DINOv2 + CAL V1.3 training completed! ====="
+echo "===== All DINOv2 + CAL V1.4 training completed! ====="

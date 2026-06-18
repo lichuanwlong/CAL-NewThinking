@@ -25,8 +25,42 @@ class SLModel(pl.LightningModule):
                 logger.info(f'resume model from {args.model.resume}')
 
     def configure_optimizers(self):
-        optimizer = optimizers.__dict__[self.args.optimizer.name](
-            self.encoder.parameters(), **vars(self.args.optimizer.params))
+        # --- V1.4 FIX: Differential learning rates for ViT ---
+        # Backbone (frozen layers already excluded by requires_grad=False)
+        # gets lower LR, new layers (projection, fc2, etc.) get higher LR
+        is_vit = hasattr(self.encoder, 'encoder') and hasattr(self.encoder.encoder, 'blocks')
+        
+        if is_vit:
+            # Separate parameters: ViT backbone vs new layers
+            vit_params = []
+            new_params = []
+            vit_param_names = []
+            
+            for name, param in self.encoder.named_parameters():
+                if not param.requires_grad:
+                    continue
+                if 'encoder.' in name:  # ViT backbone params (only unfrozen ones)
+                    vit_params.append(param)
+                    vit_param_names.append(name)
+                else:  # New layers: projection, fc2, bottleneck, fft_attn, etc.
+                    new_params.append(param)
+            
+            backbone_lr = getattr(self.args.optimizer.params, 'lr', 5e-5) * 0.2  # 1/5 of head LR
+            head_lr = getattr(self.args.optimizer.params, 'lr', 5e-5)
+            
+            param_groups = [
+                {'params': vit_params, 'lr': backbone_lr, 'name': 'vit_backbone'},
+                {'params': new_params, 'lr': head_lr, 'name': 'new_layers'},
+            ]
+            
+            optimizer = optimizers.__dict__[self.args.optimizer.name](
+                param_groups, **{k: v for k, v in vars(self.args.optimizer.params).items() if k != 'lr'})
+            
+            logger.info(f'Differential LR: vit_backbone={backbone_lr:.2e} ({len(vit_params)} params), '
+                       f'new_layers={head_lr:.2e} ({len(new_params)} params)')
+        else:
+            optimizer = optimizers.__dict__[self.args.optimizer.name](
+                self.encoder.parameters(), **vars(self.args.optimizer.params))
 
         if self.args.scheduler.name == "None":
             return optimizer

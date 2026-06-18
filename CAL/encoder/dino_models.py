@@ -130,6 +130,22 @@ class DINO_Classifier(nn.Module):
             num_classes=0  # Remove classification head, use as feature extractor
         )
         
+        # --- V1.4 FIX: Freeze early ViT layers to preserve pretrained features ---
+        # DINOv2 pretrained features are excellent but get destroyed during fine-tuning.
+        # Freeze first 8 blocks (out of 12), only fine-tune last 4 blocks + head.
+        # This prevents the "feature drift" that causes Novel ACC to drop from 50%→36%.
+        num_blocks = len(self.encoder.blocks)
+        freeze_blocks = num_blocks - 4  # freeze all but last 4 blocks
+        for i in range(freeze_blocks):
+            for param in self.encoder.blocks[i].parameters():
+                param.requires_grad = False
+        # Also freeze patch embed and pos embed
+        for param in self.encoder.patch_embed.parameters():
+            param.requires_grad = False
+        if hasattr(self.encoder, 'pos_embed') and self.encoder.pos_embed is not None:
+            self.encoder.pos_embed.requires_grad = False
+        logger.info(f'DINO_Classifier V1.4: Frozen first {freeze_blocks}/{num_blocks} ViT blocks + patch_embed + pos_embed')
+        
         # DINOv2 feature dimension (768 for vit_base)
         self.num_features = self.encoder.num_features
         self.img_size = img_size
@@ -172,10 +188,11 @@ class DINO_Classifier(nn.Module):
             
             # --- FIX: Learnable temperature to control confidence scale ---
             # V1.1: logit_scale=10.0 → too high → overconfident → novel ACC drops
-            # V1.3: logit_scale=3.0 → lower confidence → more uncertainty → better novel detection
-            self.logit_scale = nn.Parameter(torch.ones(1) * 3.0)  # init=3.0, will be learned
+            # V1.3: logit_scale=3.0 → too low → max_probs~0.15 → below gamma=0.80 → acr_loss=0!
+            # V1.4: logit_scale=15.0 → max_probs~0.90 → passes gamma=0.80 → acr_loss works!
+            self.logit_scale = nn.Parameter(torch.ones(1) * 15.0)  # init=15.0, will be learned
             
-            logger.info(f'DINO_Classifier V1.3: BNNeck enabled, prototype std=0.01 + L2 norm + logit_scale=3.0')
+            logger.info(f'DINO_Classifier V1.4: BNNeck enabled, prototype std=0.01 + L2 norm + logit_scale=15.0')
         else:
             self.fc2 = nn.Linear(self.num_features, num_classes)
             
