@@ -48,6 +48,9 @@ class SLModel(pl.LightningModule):
             backbone_lr = getattr(self.args.optimizer.params, 'lr', 5e-5) * 0.2  # 1/5 of head LR
             head_lr = getattr(self.args.optimizer.params, 'lr', 5e-5)
             
+            # --- V1.5: backbone LR 0.2→0.3 (more adaptation with 6 unfrozen blocks) ---
+            backbone_lr = getattr(self.args.optimizer.params, 'lr', 5e-5) * 0.3
+            
             param_groups = [
                 {'params': vit_params, 'lr': backbone_lr, 'name': 'vit_backbone'},
                 {'params': new_params, 'lr': head_lr, 'name': 'new_layers'},

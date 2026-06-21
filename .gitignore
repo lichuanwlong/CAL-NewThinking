@@ -18,6 +18,7 @@ exp/
 *.ckpt
 *.pth
 lightning_logs/
+*.npz
 
 # Data
 data/

@@ -125,7 +125,9 @@ class CAL_OWDFA(SLModel):
             # Standard cross-entropy loss
             sup_logits = torch.cat([labeled_v1_logits, labeled_v2_logits], dim=0)
             sup_labels = torch.cat([targets[labeled_mask]] * 2, dim=0)
-            cls_loss = F.cross_entropy(sup_logits, sup_labels)
+            # V1.4: cls_loss = F.cross_entropy(sup_logits, sup_labels)
+            # V1.5: label_smoothing=0.1 → less overconfident → better novel detection
+            cls_loss = F.cross_entropy(sup_logits, sup_labels, label_smoothing=0.1)
         else:
             cls_loss = torch.tensor(0.0, device=self.device)
 
@@ -178,7 +180,9 @@ class CAL_OWDFA(SLModel):
 
                 logits_valid = logits_u[valid_mask]
                 targets_valid = pseudo_targets[valid_mask]
-                acr_loss = F.cross_entropy(logits_valid, targets_valid)
+                # V1.4: acr_loss = F.cross_entropy(logits_valid, targets_valid)
+                # V1.5: label_smoothing=0.1 for pseudo labels too
+                acr_loss = F.cross_entropy(logits_valid, targets_valid, label_smoothing=0.1)
 
 
         # Total loss

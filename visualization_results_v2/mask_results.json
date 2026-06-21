@@ -1,0 +1,58 @@
+{
+  "none": {
+    "resnet": {
+      "all_acc": 0.8478,
+      "known_acc": 0.9646666666666667,
+      "novel_acc": 0.722,
+      "novel_reject": 0.8335
+    },
+    "dino": {
+      "all_acc": 0.7674,
+      "known_acc": 0.9786666666666667,
+      "novel_acc": 0.543,
+      "novel_reject": 0.816
+    }
+  },
+  "gray": {
+    "resnet": {
+      "all_acc": 0.4922,
+      "known_acc": 0.5476666666666666,
+      "novel_acc": 0.471,
+      "novel_reject": 0.7465
+    },
+    "dino": {
+      "all_acc": 0.5496,
+      "known_acc": 0.685,
+      "novel_acc": 0.438,
+      "novel_reject": 0.6825
+    }
+  },
+  "blur": {
+    "resnet": {
+      "all_acc": 0.3348,
+      "known_acc": 0.18933333333333333,
+      "novel_acc": 0.207,
+      "novel_reject": 0.8825
+    },
+    "dino": {
+      "all_acc": 0.4184,
+      "known_acc": 0.43866666666666665,
+      "novel_acc": 0.3345,
+      "novel_reject": 0.8655
+    }
+  },
+  "noise": {
+    "resnet": {
+      "all_acc": 0.2726,
+      "known_acc": 0.22266666666666668,
+      "novel_acc": 0.2735,
+      "novel_reject": 0.5975
+    },
+    "dino": {
+      "all_acc": 0.4394,
+      "known_acc": 0.412,
+      "novel_acc": 0.297,
+      "novel_reject": 0.375
+    }
+  }
+}
