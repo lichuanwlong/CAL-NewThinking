@@ -55,6 +55,8 @@ class CAL_OWDFA(SLModel):
             'regularization_loss',
             'acr_loss',
             'ccr_loss',
+            'scene_aux_loss',
+            'orth_loss',
         ]
         return loss_name
     
@@ -185,14 +187,60 @@ class CAL_OWDFA(SLModel):
                 acr_loss = F.cross_entropy(logits_valid, targets_valid, label_smoothing=0.1)
 
 
+        # ============================================================
+        # (5) V1.9: Scene branch auxiliary loss
+        #   - Scene branch also learns from labeled data
+        #   - Helps scene branch capture background context
+        # ============================================================
+        scene_aux_loss = torch.tensor(0.0, device=self.device)
+        has_scene_branch = hasattr(self.encoder, 'get_scene_logits') and callable(self.encoder.get_scene_logits)
+
+        if has_scene_branch and torch.any(labeled_mask):
+            # Get scene branch logits for weak view
+            scene_logits_weak = self.encoder.get_scene_logits(images[0])
+            scene_labeled_logits = scene_logits_weak[labeled_mask] / self.student_temp
+            scene_labeled_targets = targets[labeled_mask]
+            scene_aux_loss = F.cross_entropy(scene_labeled_logits, scene_labeled_targets, label_smoothing=0.1)
+
+        # ============================================================
+        # (6) V1.9: Orthogonal constraint loss
+        #   - Force scene and identity features to be independent
+        #   - L_orth = ||feat_scene^T @ feat_identity||_F^2
+        #   - Ramp up weight over first 10 epochs
+        # ============================================================
+        orth_loss = torch.tensor(0.0, device=self.device)
+        has_orth = hasattr(self.encoder, 'get_raw_features') and callable(self.encoder.get_raw_features)
+
+        if has_orth:
+            # Get raw features (before BNNeck)
+            raw_scene, raw_identity = self.encoder.get_raw_features(images[0])
+
+            # Normalize features
+            raw_scene_norm = F.normalize(raw_scene, p=2, dim=1)
+            raw_identity_norm = F.normalize(raw_identity, p=2, dim=1)
+
+            # Orthogonal loss: cosine similarity should be close to 0
+            # L_orth = mean((feat_scene · feat_identity)^2)
+            cos_sim = (raw_scene_norm * raw_identity_norm).sum(dim=1)
+            orth_loss = (cos_sim ** 2).mean()
+
         # Total loss
-        total_loss = cls_loss + regularization_loss + acr_loss + self.ccr_weight * ccr_loss
+        scene_aux_weight = 0.3
+        # Ramp up orth loss weight: 0 → 0.5 over first 10 epochs
+        orth_weight = min(self.current_epoch / 10.0, 1.0) * 0.5
+
+        total_loss = (cls_loss + regularization_loss + acr_loss
+                      + self.ccr_weight * ccr_loss
+                      + scene_aux_weight * scene_aux_loss
+                      + orth_weight * orth_loss)
 
         loss_map['total_loss'] = total_loss
         loss_map['cls_loss'] = cls_loss
         loss_map['regularization_loss'] = regularization_loss
         loss_map['acr_loss'] = acr_loss
         loss_map['ccr_loss'] = ccr_loss
+        loss_map['scene_aux_loss'] = scene_aux_loss
+        loss_map['orth_loss'] = orth_loss
 
         for key, value in loss_map.items():
             update_meter(
@@ -294,15 +342,24 @@ class CAL_OWDFA(SLModel):
             if all_logits is None:
                 return
 
+            # V1.9 compatibility: use identity_fc as primary prototype (V1.9 uses identity_fc/scene_fc)
+            # V1.7/V1.8 used sem_fc, V1.5/V1.6 used fc2
+            if hasattr(self.encoder, 'identity_fc'):
+                proto_param = self.encoder.identity_fc
+            elif hasattr(self.encoder, 'sem_fc'):
+                proto_param = self.encoder.sem_fc
+            else:
+                proto_param = self.encoder.fc2
+
             # Analyze prototype usage statistics
-            proto_weight = self.encoder.fc2[: self.encoder.valid_proto_num].detach()
+            proto_weight = proto_param[: self.encoder.valid_proto_num].detach()
             usage_count = self._analyze_prototypes_from_logits(
                 all_logits.detach(),
                 proto_weight,
                 epoch=self.current_epoch,
             )
 
-            logger.info(f"Before merging: fc2 shape = {self.encoder.fc2.shape}")
+            logger.info(f"Before merging: proto shape = {proto_param.shape}")
 
             # Merge unlabeled prototypes (keep known prototypes untouched)
             new_fc2 = self._merge_unlabeled_prototypes(
@@ -316,9 +373,35 @@ class CAL_OWDFA(SLModel):
             new_num = new_fc2.shape[0]
             if new_num < self.encoder.valid_proto_num:
                 with torch.no_grad():
-                    self.encoder.fc2[:new_num].copy_(new_fc2)
-                    self.encoder.fc2[new_num:self.encoder.valid_proto_num].zero_()
+                    proto_param[:new_num].copy_(new_fc2)
+                    proto_param[new_num:self.encoder.valid_proto_num].zero_()
                     self.encoder.valid_proto_num = new_num
+                    # V1.9: also update scene_fc prototypes
+                    if hasattr(self.encoder, 'scene_fc'):
+                        scene_proto = self.encoder.scene_fc[:self.encoder.valid_proto_num].detach()
+                        scene_new = self._merge_unlabeled_prototypes(
+                            fc_weight=scene_proto,
+                            usage_count=usage_count,
+                            num_known_protos=self.num_known,
+                            unlabeled_usage_coverage=self.unlabeled_usage_coverage,
+                        )
+                        scene_new_num = scene_new.shape[0]
+                        if scene_new_num < self.encoder.valid_proto_num:
+                            self.encoder.scene_fc[:scene_new_num].copy_(scene_new)
+                            self.encoder.scene_fc[scene_new_num:self.encoder.valid_proto_num].zero_()
+                    # V1.7/V1.8: also update freq_fc prototypes
+                    elif hasattr(self.encoder, 'freq_fc'):
+                        freq_proto = self.encoder.freq_fc[:self.encoder.valid_proto_num].detach()
+                        freq_new = self._merge_unlabeled_prototypes(
+                            fc_weight=freq_proto,
+                            usage_count=usage_count,
+                            num_known_protos=self.num_known,
+                            unlabeled_usage_coverage=self.unlabeled_usage_coverage,
+                        )
+                        freq_new_num = freq_new.shape[0]
+                        if freq_new_num < self.encoder.valid_proto_num:
+                            self.encoder.freq_fc[:freq_new_num].copy_(freq_new)
+                            self.encoder.freq_fc[freq_new_num:self.encoder.valid_proto_num].zero_()
 
             logger.info(f"After merging: valid prototypes = {self.encoder.valid_proto_num}")
 
