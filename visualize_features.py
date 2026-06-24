@@ -1,7 +1,7 @@
 """
 Feature Space Visualization for OWDFA-CAL
 
-Two key experiments to verify the hypothesis:
+Three key experiments to verify the hypothesis:
   DINOv2 clusters by IDENTITY (semantic), not by GENERATOR (fingerprint).
 
 Experiment 1: t-SNE Visualization
@@ -14,12 +14,20 @@ Experiment 2: Face Masking
   - Mask/blur the face region (keep only background/noise)
   - If DINOv2 accuracy drops dramatically but ResNet stays stable,
     DINOv2 relies on identity semantics, not generator fingerprints
+
+Experiment 3: CKA + MI Quantitative Analysis
+  - CKA (Centered Kernel Alignment): quantify feature-label similarity
+  - MI (Mutual Information): quantify information sharing
+  - Compare ResNet50 vs DINOv2 with generator labels vs identity labels
+  - Expected: ResNet high MI with generator, DINOv2 high MI with identity
 """
 
 import os
 import sys
 import argparse
 import numpy as np
+import re
+from collections import defaultdict
 
 # Disable deterministic algorithms before importing torch/CAL
 # (t-SNE uses non-deterministic operations that segfault with deterministic mode)
@@ -617,14 +625,15 @@ def main():
     parser.add_argument('--device', type=str, default='cuda:0')
     parser.add_argument('--max_samples', type=int, default=2000, help='Max samples for t-SNE')
     parser.add_argument('--output_dir', type=str, default='visualization_results')
-    parser.add_argument('--resnet_ckpt', type=str, default='', help='ResNet checkpoint path')
-    parser.add_argument('--dino_ckpt', type=str, default='', help='DINO checkpoint path')
+    parser.add_argument('--resnet_ckpt', type=str, default='exp/OWDFA_CAL/Protocol1_seed2025_(10.06.2026_|_42.579)/checkpoints/best_1_2025.ckpt', help='ResNet checkpoint path')
+    parser.add_argument('--dino_ckpt', type=str, default='exp/OWDFA_CAL/DINO_CAL_V19_Protocol1_seed2025_(24.06.2026_|_42.299)/checkpoints/best_1_2025.ckpt', help='DINO checkpoint path')
     parser.add_argument('--img_size_resnet', type=int, default=224)
     parser.add_argument('--img_size_dino', type=int, default=336)
     parser.add_argument('--batch_size', type=int, default=32)
     parser.add_argument('--mask_ratio', type=float, default=0.5)
     parser.add_argument('--skip_tsne', action='store_true', help='Skip t-SNE (only do mask experiment)')
     parser.add_argument('--skip_mask', action='store_true', help='Skip mask experiment (only do t-SNE)')
+    parser.add_argument('--skip_cka_mi', action='store_true', help='Skip CKA+MI experiment')
     args = parser.parse_args()
     
     os.makedirs(args.output_dir, exist_ok=True)
@@ -649,6 +658,24 @@ def main():
     logger.info(f"Known classes: {known_classes}")
     logger.info(f"Novel classes: {novel_classes}")
     logger.info(f"Target remap: e.g. class 3 -> {target_xform_dict[3]}, class 2 -> {target_xform_dict[2]}")
+    
+    # Pre-compute shared indices (used by t-SNE and CKA+MI experiments)
+    # Need a dataset to know the total size
+    _tmp_dataset = OWDFADataset(
+        root=args.dataset_root,
+        train=False,
+        known_classes=known_classes,
+        train_classes=train_classes,
+        seed=args.seed,
+        transform=None,
+        crop_face=False,
+        predictor_path=args.predictor_path,
+    )
+    indices = np.random.RandomState(42).choice(
+        len(_tmp_dataset), min(args.max_samples, len(_tmp_dataset)), replace=False
+    )
+    logger.info(f"Shared sample indices: {len(indices)} samples (seed=42)")
+    del _tmp_dataset
     
     # =========================================================================
     # Experiment 1: t-SNE Visualization
@@ -678,10 +705,7 @@ def main():
             predictor_path=args.predictor_path,
         )
         
-        # Subsample for t-SNE
-        indices = np.random.RandomState(42).choice(
-            len(resnet_dataset), min(args.max_samples, len(resnet_dataset)), replace=False
-        )
+        # Subsample for t-SNE (reuse pre-computed indices)
         resnet_subset = Subset(resnet_dataset, indices)
         resnet_loader = DataLoader(resnet_subset, batch_size=args.batch_size, shuffle=False, num_workers=4)
         
@@ -759,6 +783,162 @@ def main():
             dino_data['features'], dino_data['labels'], label_names,
             title="DINOv2 Features (colored by Category)",
             save_path=os.path.join(args.output_dir, "dino_tsne_category.png"),
+        )
+    
+    # =========================================================================
+    # Experiment 3: CKA + MI Quantitative Analysis
+    # =========================================================================
+    if not args.skip_cka_mi:
+        logger.info("=" * 60)
+        logger.info("Experiment 3: CKA + MI Quantitative Analysis")
+        logger.info("=" * 60)
+        
+        # Check if features are already extracted from t-SNE experiment
+        resnet_feat_path = os.path.join(args.output_dir, 'resnet_features.npz')
+        dino_feat_path = os.path.join(args.output_dir, 'dino_features.npz')
+        
+        if os.path.exists(resnet_feat_path) and os.path.exists(dino_feat_path):
+            logger.info("Reusing features from t-SNE experiment")
+            resnet_data = np.load(resnet_feat_path)
+            resnet_feats = resnet_data['features']
+            resnet_labels = resnet_data['labels']
+            
+            dino_data = np.load(dino_feat_path)
+            dino_feats = dino_data['features']
+            dino_labels = dino_data['labels']
+            
+            # Need to extract identity labels from image paths
+            # Reload datasets to get image paths
+            logger.info("Extracting identity labels from image paths...")
+            
+            # ResNet dataset
+            resnet_transform = T.Compose([
+                T.Resize((args.img_size_resnet, args.img_size_resnet)),
+                T.ToTensor(),
+                T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ])
+            resnet_dataset = OWDFADataset(
+                root=args.dataset_root,
+                train=False,
+                known_classes=known_classes,
+                train_classes=train_classes,
+                seed=args.seed,
+                transform=resnet_transform,
+                target_transform=target_transform,
+                crop_face=True,
+                predictor_path=args.predictor_path,
+            )
+            resnet_subset = Subset(resnet_dataset, indices)
+            
+            # Extract identity labels from ResNet subset
+            resnet_identity_labels = []
+            for idx in indices:
+                path = resnet_dataset.samples[idx][0]
+                identity_id = extract_identity_from_path(path)
+                resnet_identity_labels.append(identity_id)
+            resnet_identity_labels = np.array(resnet_identity_labels)
+            
+            # DINO dataset
+            dino_transform = T.Compose([
+                T.Resize((args.img_size_dino, args.img_size_dino)),
+                T.ToTensor(),
+                T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ])
+            dino_dataset = OWDFADataset(
+                root=args.dataset_root,
+                train=False,
+                known_classes=known_classes,
+                train_classes=train_classes,
+                seed=args.seed,
+                transform=dino_transform,
+                target_transform=target_transform,
+                crop_face=True,
+                predictor_path=args.predictor_path,
+            )
+            dino_subset = Subset(dino_dataset, indices)
+            
+            # Extract identity labels from DINO subset
+            dino_identity_labels = []
+            for idx in indices:
+                path = dino_dataset.samples[idx][0]
+                identity_id = extract_identity_from_path(path)
+                dino_identity_labels.append(identity_id)
+            dino_identity_labels = np.array(dino_identity_labels)
+            
+            logger.info(f"Extracted {len(resnet_identity_labels)} ResNet identity labels")
+            logger.info(f"Extracted {len(dino_identity_labels)} DINO identity labels")
+            
+        else:
+            logger.info("Features not found, extracting from scratch...")
+            
+            # ResNet feature extraction
+            logger.info("Extracting ResNet50 features with identity labels...")
+            resnet_transform = T.Compose([
+                T.Resize((args.img_size_resnet, args.img_size_resnet)),
+                T.ToTensor(),
+                T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ])
+            resnet_dataset = OWDFADataset(
+                root=args.dataset_root,
+                train=False,
+                known_classes=known_classes,
+                train_classes=train_classes,
+                seed=args.seed,
+                transform=resnet_transform,
+                target_transform=target_transform,
+                crop_face=True,
+                predictor_path=args.predictor_path,
+            )
+            resnet_subset = Subset(resnet_dataset, indices)
+            resnet_loader = DataLoader(resnet_subset, batch_size=args.batch_size, shuffle=False, num_workers=4)
+            
+            resnet_model = load_resnet_model(args.resnet_ckpt, num_classes, device)
+            resnet_feats, resnet_labels, resnet_identity_labels, _ = extract_features_with_identity(
+                resnet_model, resnet_loader, device, args.max_samples
+            )
+            del resnet_model
+            torch.cuda.empty_cache()
+            
+            # DINO feature extraction
+            logger.info("Extracting DINOv2 features with identity labels...")
+            dino_transform = T.Compose([
+                T.Resize((args.img_size_dino, args.img_size_dino)),
+                T.ToTensor(),
+                T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            ])
+            dino_dataset = OWDFADataset(
+                root=args.dataset_root,
+                train=False,
+                known_classes=known_classes,
+                train_classes=train_classes,
+                seed=args.seed,
+                transform=dino_transform,
+                target_transform=target_transform,
+                crop_face=True,
+                predictor_path=args.predictor_path,
+            )
+            dino_subset = Subset(dino_dataset, indices)
+            dino_loader = DataLoader(dino_subset, batch_size=args.batch_size, shuffle=False, num_workers=4)
+            
+            dino_model = load_dino_model(args.dino_ckpt, num_classes, device, args.img_size_dino)
+            dino_feats, dino_labels, dino_identity_labels, _ = extract_features_with_identity(
+                dino_model, dino_loader, device, args.max_samples
+            )
+            del dino_model
+            torch.cuda.empty_cache()
+        
+        # Run CKA + MI analysis
+        logger.info(f"\nResNet features shape: {resnet_feats.shape}")
+        logger.info(f"DINO features shape: {dino_feats.shape}")
+        logger.info(f"Unique identity labels: {len(np.unique(resnet_identity_labels))}")
+        
+        analyze_cka_mi(
+            resnet_feats=resnet_feats,
+            resnet_labels=resnet_labels,
+            dino_feats=dino_feats,
+            dino_labels=dino_labels,
+            identity_labels=resnet_identity_labels,  # Use ResNet identity labels (same samples)
+            save_dir=args.output_dir
         )
     
     # =========================================================================
@@ -962,6 +1142,464 @@ def main():
             logger.info(f"Bar chart saved to {args.output_dir}/mask_comparison.png")
         except Exception as e:
             logger.warning(f"Failed to plot bar chart: {e}")
+
+
+# ===========================================================================
+# CKA (Centered Kernel Alignment)
+# ===========================================================================
+def compute_cka(X, Y):
+    """Compute linear CKA between two feature matrices.
+    
+    CKA measures the similarity between two representations.
+    Values range from 0 (no similarity) to 1 (perfect similarity).
+    
+    Args:
+        X: [N, D1] feature matrix
+        Y: [N, D2] feature matrix
+    
+    Returns:
+        CKA value in [0, 1]
+    """
+    # Center the matrices
+    X = X - X.mean(axis=0, keepdims=True)
+    Y = Y - Y.mean(axis=0, keepdims=True)
+    
+    # Compute cross-covariance
+    # HSIC(X, Y) = ||X^T Y||_F^2
+    hsic = np.linalg.norm(X.T @ Y, ord='fro') ** 2
+    
+    # Normalization terms
+    hsic_xx = np.linalg.norm(X.T @ X, ord='fro') ** 2
+    hsic_yy = np.linalg.norm(Y.T @ Y, ord='fro') ** 2
+    
+    # CKA
+    cka = hsic / (np.sqrt(hsic_xx * hsic_yy) + 1e-8)
+    return cka
+
+
+def compute_cka_with_labels(features, labels):
+    """Compute CKA between features and one-hot label encoding.
+    
+    This measures how well the feature space aligns with the label structure.
+    
+    Args:
+        features: [N, D] feature matrix
+        labels: [N] integer labels
+    
+    Returns:
+        CKA value
+    """
+    # Create one-hot encoding of labels
+    unique_labels = np.unique(labels)
+    n_classes = len(unique_labels)
+    label_to_idx = {l: i for i, l in enumerate(unique_labels)}
+    
+    one_hot = np.zeros((len(labels), n_classes))
+    for i, l in enumerate(labels):
+        one_hot[i, label_to_idx[l]] = 1.0
+    
+    return compute_cka(features, one_hot)
+
+
+# ===========================================================================
+# Mutual Information (MI)
+# ===========================================================================
+def compute_mi(features, labels, n_bins=15):
+    """Compute normalized mutual information between features and labels.
+    
+    Uses vectorized histogram-based MI estimation:
+    1. PCA to reduce dimensionality
+    2. For each PCA dimension, discretize into bins
+    3. Compute joint distribution P(feature_bin, label)
+    4. Compute MI = sum P(x,y) * log(P(x,y) / (P(x)*P(y)))
+    5. Normalize by sqrt(H(X)*H(Y))
+    
+    Fully vectorized - no Python loops over samples.
+    
+    Args:
+        features: [N, D] feature matrix
+        labels: [N] integer labels
+        n_bins: number of bins for feature discretization
+    
+    Returns:
+        Normalized MI value in [0, 1]
+    """
+    from sklearn.decomposition import PCA
+    
+    # Reduce dimensionality via PCA
+    n_components = min(20, features.shape[1])
+    if features.shape[1] > n_components:
+        pca = PCA(n_components=n_components, random_state=42)
+        features_reduced = pca.fit_transform(features)
+    else:
+        features_reduced = features
+    
+    N = len(labels)
+    unique_labels = np.unique(labels)
+    n_classes = len(unique_labels)
+    
+    # Map labels to contiguous indices
+    label_map = {l: i for i, l in enumerate(unique_labels)}
+    label_indices = np.array([label_map[l] for l in labels])
+    
+    nmi_values = []
+    
+    for d in range(features_reduced.shape[1]):
+        feat_d = features_reduced[:, d]
+        
+        # Quantile-based binning
+        percentiles = np.linspace(0, 100, n_bins + 1)
+        bin_edges = np.percentile(feat_d, percentiles)
+        bin_edges[0] -= 1e-8
+        bin_edges[-1] += 1e-8
+        bin_edges = np.unique(bin_edges)
+        actual_n_bins = len(bin_edges) - 1
+        if actual_n_bins < 2:
+            continue
+        
+        feat_binned = np.clip(np.digitize(feat_d, bin_edges) - 1, 0, actual_n_bins - 1)
+        
+        # Vectorized joint distribution computation
+        joint = np.zeros((actual_n_bins, n_classes), dtype=np.float64)
+        np.add.at(joint, (feat_binned, label_indices), 1.0)
+        joint /= N
+        
+        # Marginals
+        p_feat = joint.sum(axis=1)
+        p_label = joint.sum(axis=0)
+        
+        # Vectorized MI computation (avoid boolean indexing on broadcast arrays)
+        outer = p_feat[:, None] * p_label[None, :]  # joint expected under independence
+        log_ratio = np.zeros_like(joint)
+        valid = (joint > 0) & (outer > 0)
+        log_ratio[valid] = np.log(joint[valid] / outer[valid])
+        mi_d = np.sum(joint * log_ratio)
+        
+        # Per-dimension entropies
+        h_feat = -np.sum(p_feat[p_feat > 0] * np.log(p_feat[p_feat > 0]))
+        h_label_d = -np.sum(p_label[p_label > 0] * np.log(p_label[p_label > 0]))
+        
+        # Per-dimension NMI
+        if h_feat > 0 and h_label_d > 0:
+            nmi_d = mi_d / np.sqrt(h_feat * h_label_d)
+        else:
+            nmi_d = 0.0
+        
+        nmi_values.append(nmi_d)
+    
+    # Average NMI across PCA dimensions
+    if nmi_values:
+        nmi = float(np.mean(nmi_values))
+    else:
+        nmi = 0.0
+    
+    return nmi
+
+
+# ===========================================================================
+# CKA + MI Analysis and Visualization
+# ===========================================================================
+def analyze_cka_mi(resnet_feats, resnet_labels, dino_feats, dino_labels,
+                   identity_labels, save_dir):
+    """Run CKA and MI analysis comparing ResNet50 vs DINOv2.
+    
+    Args:
+        resnet_feats: [N, D] ResNet features
+        resnet_labels: [N] generator labels for ResNet
+        dino_feats: [N, D] DINO features  
+        dino_labels: [N] generator labels for DINO
+        identity_labels: [N] identity/person labels (same for both models)
+        save_dir: directory to save results
+    """
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    
+    results = {}
+    
+    logger.info("=" * 60)
+    logger.info("Experiment 3: CKA + MI Quantitative Analysis")
+    logger.info("=" * 60)
+    
+    # --- CKA Analysis ---
+    logger.info("\n--- CKA (Centered Kernel Alignment) ---")
+    
+    # ResNet CKA with generator labels
+    resnet_cka_gen = compute_cka_with_labels(resnet_feats, resnet_labels)
+    logger.info(f"ResNet50 CKA with Generator Labels: {resnet_cka_gen:.4f}")
+    
+    # ResNet CKA with identity labels
+    resnet_cka_id = compute_cka_with_labels(resnet_feats, identity_labels)
+    logger.info(f"ResNet50 CKA with Identity Labels:  {resnet_cka_id:.4f}")
+    
+    # DINO CKA with generator labels
+    dino_cka_gen = compute_cka_with_labels(dino_feats, dino_labels)
+    logger.info(f"DINOv2   CKA with Generator Labels: {dino_cka_gen:.4f}")
+    
+    # DINO CKA with identity labels
+    dino_cka_id = compute_cka_with_labels(dino_feats, identity_labels)
+    logger.info(f"DINOv2   CKA with Identity Labels:  {dino_cka_id:.4f}")
+    
+    results['cka'] = {
+        'resnet_generator': resnet_cka_gen,
+        'resnet_identity': resnet_cka_id,
+        'dino_generator': dino_cka_gen,
+        'dino_identity': dino_cka_id,
+    }
+    
+    # --- MI Analysis ---
+    logger.info("\n--- MI (Mutual Information) ---")
+    
+    resnet_mi_gen = compute_mi(resnet_feats, resnet_labels)
+    logger.info(f"ResNet50 MI with Generator Labels: {resnet_mi_gen:.4f}")
+    
+    resnet_mi_id = compute_mi(resnet_feats, identity_labels)
+    logger.info(f"ResNet50 MI with Identity Labels:  {resnet_mi_id:.4f}")
+    
+    dino_mi_gen = compute_mi(dino_feats, dino_labels)
+    logger.info(f"DINOv2   MI with Generator Labels: {dino_mi_gen:.4f}")
+    
+    dino_mi_id = compute_mi(dino_feats, identity_labels)
+    logger.info(f"DINOv2   MI with Identity Labels:  {dino_mi_id:.4f}")
+    
+    results['mi'] = {
+        'resnet_generator': resnet_mi_gen,
+        'resnet_identity': resnet_mi_id,
+        'dino_generator': dino_mi_gen,
+        'dino_identity': dino_mi_id,
+    }
+    
+    # --- Key Findings ---
+    logger.info("\n--- Key Findings ---")
+    
+    # CKA comparison
+    resnet_pref_gen = resnet_cka_gen > resnet_cka_id
+    dino_pref_id = dino_cka_id > dino_cka_gen
+    
+    if resnet_pref_gen:
+        logger.info(f"ResNet50: CKA prefers GENERATOR ({resnet_cka_gen:.4f} > {resnet_cka_id:.4f})")
+    else:
+        logger.info(f"ResNet50: CKA prefers IDENTITY ({resnet_cka_id:.4f} > {resnet_cka_gen:.4f})")
+    
+    if dino_pref_id:
+        logger.info(f"DINOv2:   CKA prefers IDENTITY ({dino_cka_id:.4f} > {dino_cka_gen:.4f})")
+    else:
+        logger.info(f"DINOv2:   CKA prefers GENERATOR ({dino_cka_gen:.4f} > {dino_cka_id:.4f})")
+    
+    # MI comparison
+    resnet_mi_pref_gen = resnet_mi_gen > resnet_mi_id
+    dino_mi_pref_id = dino_mi_id > dino_mi_gen
+    
+    if resnet_mi_pref_gen:
+        logger.info(f"ResNet50: MI prefers GENERATOR ({resnet_mi_gen:.4f} > {resnet_mi_id:.4f})")
+    else:
+        logger.info(f"ResNet50: MI prefers IDENTITY ({resnet_mi_id:.4f} > {resnet_mi_gen:.4f})")
+    
+    if dino_mi_pref_id:
+        logger.info(f"DINOv2:   MI prefers IDENTITY ({dino_mi_id:.4f} > {dino_mi_gen:.4f})")
+    else:
+        logger.info(f"DINOv2:   MI prefers GENERATOR ({dino_mi_gen:.4f} > {dino_mi_id:.4f})")
+    
+    # Overall conclusion
+    logger.info("\n--- Conclusion ---")
+    if resnet_pref_gen and dino_pref_id:
+        logger.info("CONFIRMED: ResNet learns generator fingerprints, DINOv2 learns identity semantics")
+    elif resnet_pref_gen and not dino_pref_id:
+        logger.info("PARTIAL: ResNet learns generator, but DINOv2 also learns generator (not as expected)")
+    elif not resnet_pref_gen and dino_pref_id:
+        logger.info("SURPRISE: ResNet learns identity, DINOv2 learns identity")
+    else:
+        logger.info("UNEXPECTED: Both models learn similar representations")
+    
+    # --- Visualization ---
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    
+    # Plot 1: CKA comparison
+    models = ['ResNet50', 'DINOv2']
+    x = np.arange(len(models))
+    width = 0.35
+    
+    cka_gen = [resnet_cka_gen, dino_cka_gen]
+    cka_id = [resnet_cka_id, dino_cka_id]
+    
+    bars1 = axes[0].bar(x - width/2, cka_gen, width, label='Generator Label', color='steelblue')
+    bars2 = axes[0].bar(x + width/2, cka_id, width, label='Identity Label', color='coral')
+    axes[0].set_ylabel('CKA Score', fontsize=12)
+    axes[0].set_title('Centered Kernel Alignment (CKA)', fontsize=13)
+    axes[0].set_xticks(x)
+    axes[0].set_xticklabels(models, fontsize=11)
+    axes[0].legend(fontsize=10)
+    axes[0].set_ylim(0, 1)
+    axes[0].grid(axis='y', alpha=0.3)
+    
+    # Add value labels on bars
+    for bar in bars1:
+        height = bar.get_height()
+        x_pos = bar.get_x() + bar.get_width() / 2
+        axes[0].text(x_pos, height + 0.02, f'{height:.3f}',
+                    ha='center', va='bottom', fontsize=9)
+    for bar in bars2:
+        height = bar.get_height()
+        x_pos = bar.get_x() + bar.get_width() / 2
+        axes[0].text(x_pos, height + 0.02, f'{height:.3f}',
+                    ha='center', va='bottom', fontsize=9)
+    
+    # Plot 2: MI comparison
+    mi_gen = [resnet_mi_gen, dino_mi_gen]
+    mi_id = [resnet_mi_id, dino_mi_id]
+    
+    bars3 = axes[1].bar(x - width/2, mi_gen, width, label='Generator Label', color='steelblue')
+    bars4 = axes[1].bar(x + width/2, mi_id, width, label='Identity Label', color='coral')
+    axes[1].set_ylabel('Normalized MI', fontsize=12)
+    axes[1].set_title('Mutual Information (MI)', fontsize=13)
+    axes[1].set_xticks(x)
+    axes[1].set_xticklabels(models, fontsize=11)
+    axes[1].legend(fontsize=10)
+    axes[1].set_ylim(0, 1)
+    axes[1].grid(axis='y', alpha=0.3)
+    
+    for bar in bars3:
+        height = bar.get_height()
+        x_pos = bar.get_x() + bar.get_width() / 2
+        axes[1].text(x_pos, height + 0.02, f'{height:.3f}',
+                    ha='center', va='bottom', fontsize=9)
+    for bar in bars4:
+        height = bar.get_height()
+        x_pos = bar.get_x() + bar.get_width() / 2
+        axes[1].text(x_pos, height + 0.02, f'{height:.3f}',
+                    ha='center', va='bottom', fontsize=9)
+    
+    plt.suptitle('Feature-Label Alignment: Generator vs Identity', fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    save_path = os.path.join(save_dir, 'cka_mi_comparison.png')
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    logger.info(f"CKA+MI comparison plot saved to {save_path}")
+    
+    # --- Radar Chart ---
+    fig, ax = plt.subplots(figsize=(8, 8), subplot_kw=dict(polar=True))
+    
+    categories = ['Generator CKA', 'Identity CKA', 'Generator MI', 'Identity MI']
+    N = len(categories)
+    angles = [n / float(N) * 2 * np.pi for n in range(N)]
+    angles += angles[:1]
+    
+    resnet_values = [resnet_cka_gen, resnet_cka_id, resnet_mi_gen, resnet_mi_id]
+    dino_values = [dino_cka_gen, dino_cka_id, dino_mi_gen, dino_mi_id]
+    resnet_values += resnet_values[:1]
+    dino_values += dino_values[:1]
+    
+    ax.plot(angles, resnet_values, 'o-', linewidth=2, label='ResNet50', color='steelblue')
+    ax.fill(angles, resnet_values, alpha=0.25, color='steelblue')
+    ax.plot(angles, dino_values, 'o-', linewidth=2, label='DINOv2', color='coral')
+    ax.fill(angles, dino_values, alpha=0.25, color='coral')
+    
+    ax.set_xticks(angles[:-1])
+    ax.set_xticklabels(categories, fontsize=10)
+    ax.set_ylim(0, 1)
+    ax.set_title('Feature-Label Alignment Radar Chart', fontsize=13, fontweight='bold', pad=20)
+    ax.legend(loc='upper right', bbox_to_anchor=(1.3, 1.1), fontsize=10)
+    
+    save_path = os.path.join(save_dir, 'cka_mi_radar.png')
+    plt.savefig(save_path, dpi=150, bbox_inches='tight')
+    plt.close()
+    logger.info(f"Radar chart saved to {save_path}")
+    
+    # Save results to JSON
+    import json
+    with open(os.path.join(save_dir, 'cka_mi_results.json'), 'w') as f:
+        json.dump(results, f, indent=2)
+    logger.info(f"Results saved to {save_dir}/cka_mi_results.json")
+    
+    return results
+
+
+# ===========================================================================
+# Extract Identity Labels from Image Paths
+# ===========================================================================
+def extract_identity_from_path(path):
+    """Extract identity ID from image path.
+    
+    Filename format: XXX_YYYYY.jpg where XXX is the identity ID.
+    """
+    filename = os.path.basename(path)
+    match = re.match(r'(\d+)_', filename)
+    if match:
+        return int(match.group(1))
+    return -1
+
+
+def extract_identity_labels(image_paths):
+    """Extract identity/person labels from image paths.
+    
+    Image filename format: XXX_YYYYY.jpg where XXX is the identity ID.
+    
+    Args:
+        image_paths: list of image path strings
+    
+    Returns:
+        identity_labels: [N] array of identity labels
+    """
+    identity_labels = []
+    for path in image_paths:
+        # Extract filename from path
+        filename = os.path.basename(path)
+        # Parse identity ID (first number before underscore)
+        match = re.match(r'(\d+)_', filename)
+        if match:
+            identity_id = int(match.group(1))
+        else:
+            identity_id = -1  # Unknown
+        identity_labels.append(identity_id)
+    
+    return np.array(identity_labels)
+
+
+# ===========================================================================
+# Feature Extraction with Identity Labels
+# ===========================================================================
+@torch.no_grad()
+def extract_features_with_identity(model, dataloader, device, max_samples=2000):
+    """Extract features, generator labels, and identity labels from a model."""
+    model.eval()
+    all_features = []
+    all_labels = []
+    all_paths = []
+    count = 0
+    
+    for batch in dataloader:
+        if count >= max_samples:
+            break
+        
+        imgs = batch['image'].to(device)
+        labels = batch['target'].cpu().numpy()
+        paths = batch.get('img_path', [''] * len(labels))
+        
+        # Get features
+        if hasattr(model, 'forward_features'):
+            feats = model.forward_features(imgs)
+        else:
+            feats = model(imgs)
+        
+        if isinstance(feats, tuple):
+            feats = feats[1]  # (logits, features)
+        
+        all_features.append(feats.cpu().numpy())
+        all_labels.extend(labels)
+        if isinstance(paths, (list, tuple)):
+            all_paths.extend(paths)
+        else:
+            all_paths.extend([''] * len(labels))
+        count += len(labels)
+    
+    features = np.concatenate(all_features, axis=0)
+    labels = np.array(all_labels[:len(features)])
+    paths = all_paths[:len(features)]
+    
+    # Extract identity labels from paths
+    identity_labels = extract_identity_labels(paths)
+    
+    return features, labels, identity_labels, paths
 
 
 if __name__ == '__main__':
