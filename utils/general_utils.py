@@ -54,6 +54,10 @@ def init_experiment(args):
     if not os.path.exists(model_root_dir):
         os.mkdir(model_root_dir)
 
+    # Create lightning_logs directory for TensorBoard
+    tb_dir = os.path.join(args.log_dir, 'lightning_logs', 'version_0')
+    os.makedirs(tb_dir, exist_ok=True)
+
     # Record the model directory and main model file path (model.pt) in args
     args.model_dir = model_root_dir
     args.model_path = os.path.join(args.model_dir, 'model.pt')
