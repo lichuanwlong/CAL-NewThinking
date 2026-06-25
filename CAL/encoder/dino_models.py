@@ -1,5 +1,5 @@
 """
-DINOv2 Classifier for CAL-OWDFA - V1.9
+DINOv2 Classifier for CAL-OWDFA
 
 V1.9: Scene/Identity Disentanglement with Orthogonal Constraint
   - Branch A (Scene): Global background/context features (avg of all patch tokens)
@@ -7,25 +7,14 @@ V1.9: Scene/Identity Disentanglement with Orthogonal Constraint
   - Orthogonal constraint: L_orth = ||feat_A^T · feat_B||_F^2
   - Inference: ONLY use identity branch for classification
 
-Key insight from V1.6-V1.8 failures:
-  - Adding frequency branch or GRL didn't help because DINOv2's feature space
-    is inherently organized by semantics, not generator fingerprints
-  - V1.9 takes a different approach: disentangle within the same feature space
-
-Architecture:
-    RGB image
-      └── DINOv2 ViT → patch tokens [B, N+1, 768]
-            ├── Scene branch: mean(pool_tokens) → 768d → BNNeck → logits_scene
-            └── Identity branch: CLS + attention-weighted → 768d → BNNeck → logits_id
-                      ↓
-            Orthogonal loss: ||feat_scene^T · feat_id||_F^2
-                      ↓
-            Inference: ONLY logits_id (discard scene branch)
-
-Training:
-  - Both branches participate in CAL (pseudo labels, confidence)
-  - Orthogonal loss forces features to be independent
-  - At inference, only identity branch is used for classification
+V2.0 (Patch-Only): Discard CLS token entirely, use patch tokens as 2D feature map
+  - Motivation: CLS token captures global semantics (identity bias), while patch
+    tokens retain local spatial information (generator fingerprints, noise patterns)
+  - Approach: Reshape patch tokens [B, N, C] → [B, C, H, W] → adaptive pooling
+  - This makes ViT behave like a CNN with spatial feature maps
+  - Key insight: DINOv2 pretraining already encodes rich local features in patch
+    tokens (e.g., DINO features for segmentation), we just need to discard the
+    semantic-dominated CLS token
 """
 
 import math
@@ -35,9 +24,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 from loguru import logger
 
-from .models import weights_init_kaiming
+from .models import weights_init_kaiming, AdaptiveAvgPool2dCustom
 
-__all__ = ['DINO_Classifier']
+__all__ = ['DINO_Classifier', 'DINO_Patch_Classifier']
 
 
 # ---------------------------------------------------------------------------
@@ -353,3 +342,152 @@ class DINO_Classifier(nn.Module):
         """Get raw features for orthogonal loss computation."""
         scene_feat, identity_feat, raw_scene, raw_identity = self.forward_features(x)
         return raw_scene, raw_identity
+
+
+# =============================================================================
+# V2.0: DINO Patch-Only Classifier
+#
+# Key idea: Discard CLS token, use patch tokens as 2D spatial feature map.
+#
+# Why this works for forgery attribution:
+#   1. CLS token is trained to capture global semantics (identity, object class)
+#      → introduces identity bias, harmful for open-set generator attribution
+#   2. Patch tokens retain local spatial features (edges, textures, noise)
+#      → generator fingerprints are local patterns, captured by patch tokens
+#   3. DINOv2 already encodes strong local features (used successfully for
+#      segmentation, depth estimation) → no need for CLS token
+#   4. Reshaping to 2D enables CNN-style pooling → spatial invariance
+#
+# Architecture:
+#   RGB image → DINOv2 ViT → patch tokens [B, N, C]
+#     → reshape to [B, C, H, W] (2D feature map)
+#     → AdaptiveAvgPool2d → BNNeck → prototypes → logits
+#
+# This is a SINGLE-BRANCH design, simpler than V1.9's dual-branch approach.
+# =============================================================================
+class DINO_Patch_Classifier(nn.Module):
+    """
+    V2.0: Discard CLS token, use patch tokens as 2D feature map.
+
+    Patch tokens [B, N, C] → reshape → [B, C, H, W] → pool → BNNeck → classify
+    """
+    def __init__(self,
+                 encoder='vit_base_patch14_dinov2',
+                 num_classes=20,
+                 drop_rate=0.2,
+                 is_feat=False,
+                 neck='no',
+                 pretrained=False,
+                 **kwargs) -> None:
+        super().__init__()
+        self.num_classes = num_classes
+        self.drop_rate = drop_rate
+        self.is_feat = is_feat
+        self.neck = neck
+
+        img_size = kwargs.pop('img_size', 336)
+
+        # ===================================================================
+        # DINOv2 Backbone (outputs all tokens including CLS)
+        # ===================================================================
+        self.encoder = timm.create_model(
+            encoder,
+            pretrained=pretrained,
+            img_size=img_size,
+            num_classes=0
+        )
+
+        # Determine patch size from model name
+        if 'patch14' in encoder:
+            self.patch_size = 14
+        elif 'patch16' in encoder:
+            self.patch_size = 16
+        elif 'patch8' in encoder:
+            self.patch_size = 8
+        else:
+            self.patch_size = 14
+
+        self.grid_size = img_size // self.patch_size  # e.g. 336/14 = 24
+        self.num_features = self.encoder.num_features  # 768 for ViT-B
+        self.img_size = img_size
+
+        # ===================================================================
+        # Pooling: treat patch tokens as 2D feature map
+        # ===================================================================
+        self.pool = AdaptiveAvgPool2dCustom((1, 1))
+
+        # ===================================================================
+        # BNNeck + Prototypes
+        # ===================================================================
+        self.dropout = nn.Dropout(drop_rate)
+
+        if self.neck == 'bnneck':
+            logger.info('DINO_Patch_Classifier: Using BNNeck')
+            self.bottleneck = nn.BatchNorm1d(self.num_features)
+            self.bottleneck.bias.requires_grad_(False)
+            self.bottleneck.apply(weights_init_kaiming)
+
+            self.fc2 = nn.Parameter(torch.empty(num_classes, self.num_features))
+            self.valid_proto_num = num_classes
+            nn.init.normal_(self.fc2, std=0.001)
+            with torch.no_grad():
+                self.fc2.data = F.normalize(self.fc2.data, p=2, dim=1)
+        else:
+            self.fc2 = nn.Linear(self.num_features, num_classes)
+
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
+        logger.info(
+            f'DINO_Patch_Classifier V2.0: encoder={encoder}, img_size={img_size}, '
+            f'patch_size={self.patch_size}, grid={self.grid_size}x{self.grid_size}, '
+            f'dim={self.num_features}, num_classes={num_classes}, neck={neck}'
+        )
+
+    def forward_features(self, x):
+        """
+        Extract patch-token-only features (discard CLS token).
+
+        Process:
+          1. DINOv2 forward → [B, N+1, C] (CLS + N patch tokens)
+          2. Drop CLS token → [B, N, C]
+          3. Reshape to 2D → [B, C, H, W]
+          4. Adaptive pooling → [B, C, 1, 1] → flatten → [B, C]
+          5. BNNeck → [B, C]
+        """
+        # Forward through DINOv2, get all tokens
+        features = self.encoder.forward_features(x)  # [B, N+1, C]
+
+        # Discard CLS token, keep only patch tokens
+        patch_tokens = features[:, 1:, :]  # [B, N, C]
+
+        # Reshape to 2D feature map: [B, N, C] → [B, C, H, W]
+        B, N, C = patch_tokens.shape
+        H = W = self.grid_size
+        patch_tokens = patch_tokens.transpose(1, 2)  # [B, C, N]
+        patch_tokens = patch_tokens.reshape(B, C, H, W)  # [B, C, H, W]
+
+        # Pool to single vector
+        feature = self.pool(patch_tokens).flatten(1)  # [B, C]
+
+        # BNNeck
+        if self.neck == 'bnneck':
+            feature = self.bottleneck(feature)
+
+        return feature
+
+    def forward(self, x):
+        feature = self.forward_features(x)
+        x = self.dropout(feature)
+
+        if self.neck == 'bnneck':
+            feature_norm = F.normalize(feature, p=2, dim=1)
+            protos = self.fc2[:self.valid_proto_num]
+            protos = F.normalize(protos, p=2, dim=1)
+            method = feature_norm @ protos.t()
+        else:
+            method = self.fc2(x)
+
+        if self.is_feat:
+            return method, feature
+        return method

@@ -150,7 +150,12 @@ class SLModel(pl.LightningModule):
 
     def predict_step(self, batch, batch_idx):
         images = batch['image']
-        feature, _ = self.encoder.forward_features(images)
+        result = self.encoder.forward_features(images)
+        # Handle both single-tensor and tuple returns
+        if isinstance(result, tuple):
+            feature = result[0]
+        else:
+            feature = result
         feature = feature.detach().cpu().numpy()
 
         return {
