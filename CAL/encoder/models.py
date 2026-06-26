@@ -74,7 +74,8 @@ class CAL_Classifier(nn.Module):
         self.neck = neck
 
         # Create backbone with pretrained weights
-        backbone_kwargs = {k: v for k, v in kwargs.items() if k != 'img_size'}
+        freeze_backbone = kwargs.pop('freeze_backbone', False)
+        backbone_kwargs = {k: v for k, v in kwargs.items() if k not in ('img_size', 'freeze_backbone')}
         
         if pretrained:
             # For non-ResNet models, use timm's pretrained loading (auto-download)
@@ -103,6 +104,12 @@ class CAL_Classifier(nn.Module):
         self.fft_attn_module = DCTAttention(in_channels=3)
         for k, v in kwargs.items():
             setattr(self, k, v)
+
+        # Freeze backbone if requested (only train head/prototype/DCT layers)
+        if freeze_backbone:
+            for param in self.encoder.parameters():
+                param.requires_grad = False
+            logger.info(f'CAL_Classifier: FROZEN ENTIRE backbone ({encoder})')
 
         if hasattr(self.encoder, 'get_classifier'):
             self.num_features = self.encoder.get_classifier().in_features

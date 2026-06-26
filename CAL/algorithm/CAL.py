@@ -6,7 +6,7 @@ import numpy as np
 
 from loguru import logger
 from CAL.algorithm.sl import SLModel
-from CAL.utils import AverageMeter, update_meter
+from CAL.utils import AverageMeter, update_meter, gather_tensor, val_stat
 
 
 class CAL_OWDFA(SLModel):
@@ -69,6 +69,111 @@ class CAL_OWDFA(SLModel):
         self._cnt_novel      = 0
         self.train_losses = {loss: AverageMeter(loss, ':.2f') for loss in self.get_loss_names()}
 
+    # -----------------------------------------------------------------
+    # Diagnostic metrics: feat_norm, proto_norm, known_conf, novel_conf
+    # Logged per validation epoch for training dynamics analysis.
+    # -----------------------------------------------------------------
+    def on_validation_epoch_start(self):
+        # Call parent to initialize standard val outputs
+        super().on_validation_epoch_start()
+        # Add diagnostic accumulators
+        self.val_step_outputs['feat_norms'] = []
+
+    def validation_step(self, batch, batch_idx):
+        images = batch['image']
+        targets = batch['target']
+
+        # Get features for norm computation
+        feat = self.encoder.forward_features(images)
+        # Handle both single-tensor and tuple returns
+        if isinstance(feat, tuple):
+            feat_for_norm = feat[0]
+        else:
+            feat_for_norm = feat
+        feat_norm = feat_for_norm.norm(dim=1).detach()
+        self.val_step_outputs['feat_norms'].extend(feat_norm)
+
+        # Get logits for confidence computation
+        output = self.encoder(images)
+        prob = F.softmax(output, dim=1)
+        conf, pred = prob.max(1)
+
+        self.val_step_outputs['preds'].extend(pred)
+        self.val_step_outputs['label'].extend(targets)
+        self.val_step_outputs['conf'].extend(conf)
+        return pred
+
+    def on_validation_epoch_end(self):
+        logger.info(f'Epoch-{self.current_epoch} validation finished')
+
+        y_pred = gather_tensor(self.val_step_outputs['preds'], dist_=False, to_numpy=True).astype(int)
+        y_label = gather_tensor(self.val_step_outputs['label'], dist_=False, to_numpy=True).astype(int)
+        y_conf = gather_tensor(self.val_step_outputs['conf'], dist_=False, to_numpy=True)
+        y_feat_norm = gather_tensor(self.val_step_outputs['feat_norms'], dist_=False, to_numpy=True)
+
+        results = val_stat(y_pred, y_label, y_conf, self.num_known)
+        self.log_dict(results, on_epoch=True)
+        logger.info(f"val_stat: {results}")
+
+        # =============================================================
+        # Diagnostic metrics
+        # =============================================================
+        # (1) Feature norm: mean L2 norm of features
+        mean_feat_norm = float(np.mean(y_feat_norm))
+
+        # (2) Prototype norm: mean L2 norm of prototype vectors
+        proto_param = self._get_proto_param()
+        if proto_param is not None:
+            proto_norms = proto_param.detach().norm(dim=1)
+            mean_proto_norm = float(proto_norms.mean().item())
+        else:
+            mean_proto_norm = 0.0
+
+        # (3-4) Confidence: separate known vs novel
+        known_mask = y_label < self.num_known
+        novel_mask = ~known_mask
+        known_num = int(known_mask.sum())
+        novel_num = int(novel_mask.sum())
+        label_min = int(y_label.min()) if len(y_label) > 0 else -1
+        label_max = int(y_label.max()) if len(y_label) > 0 else -1
+
+        mean_known_conf = float(np.mean(y_conf[known_mask])) if known_mask.any() else float('nan')
+        mean_novel_conf = float(np.mean(y_conf[novel_mask])) if novel_mask.any() else float('nan')
+        conf_gap = (mean_known_conf - mean_novel_conf) if not (np.isnan(mean_known_conf) or np.isnan(mean_novel_conf)) else float('nan')
+
+        # Log all diagnostic metrics
+        diag = {
+            'diag/feat_norm': mean_feat_norm,
+            'diag/proto_norm': mean_proto_norm,
+            'diag/known_conf': mean_known_conf if not np.isnan(mean_known_conf) else 0.0,
+            'diag/novel_conf': mean_novel_conf if not np.isnan(mean_novel_conf) else 0.0,
+            'diag/conf_gap': conf_gap if not np.isnan(conf_gap) else 0.0,
+        }
+        self.log_dict(diag, on_epoch=True)
+
+        logger.info(
+            f"[Diagnostic] label_range=[{label_min},{label_max}], "
+            f"known_num={known_num}, novel_num={novel_num}, "
+            f"feat_norm={mean_feat_norm:.4f}, proto_norm={mean_proto_norm:.4f}, "
+            f"known_conf={mean_known_conf:.4f}, novel_conf={mean_novel_conf:.4f}, "
+            f"conf_gap={conf_gap:.4f}"
+        )
+
+        try:
+            if self.args.use_wandb:
+                wandb.log(diag, step=self.current_epoch)
+        except:
+            pass
+
+    def _get_proto_param(self):
+        """Get the prototype parameter tensor from the encoder."""
+        if hasattr(self.encoder, 'identity_fc'):
+            return self.encoder.identity_fc[:self.encoder.valid_proto_num]
+        elif hasattr(self.encoder, 'sem_fc'):
+            return self.encoder.sem_fc[:self.encoder.valid_proto_num]
+        elif hasattr(self.encoder, 'fc2'):
+            return self.encoder.fc2[:self.encoder.valid_proto_num]
+        return None
 
     def training_step(self, batch, batch_idx):
 

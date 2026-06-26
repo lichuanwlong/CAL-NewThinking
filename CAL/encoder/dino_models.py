@@ -157,15 +157,24 @@ class DINO_Classifier(nn.Module):
             num_classes=0
         )
 
-        # Freeze first 6/12 blocks
+        # Handle backbone freezing
+        freeze_backbone = kwargs.pop('freeze_backbone', False)
         num_blocks = len(self.encoder.blocks)
-        freeze_blocks = num_blocks - 6
-        for i in range(freeze_blocks):
-            for param in self.encoder.blocks[i].parameters():
+
+        if freeze_backbone:
+            # Freeze ENTIRE backbone (all ViT blocks + patch_embed)
+            for param in self.encoder.parameters():
                 param.requires_grad = False
-        for param in self.encoder.patch_embed.parameters():
-            param.requires_grad = False
-        logger.info(f'DINO_Classifier V1.9: Frozen first {freeze_blocks}/{num_blocks} ViT blocks + patch_embed')
+            logger.info(f'DINO_Classifier V1.9: FROZEN ENTIRE backbone (all {num_blocks} blocks)')
+        else:
+            # Default: Freeze first 6/12 blocks
+            freeze_blocks = num_blocks - 6
+            for i in range(freeze_blocks):
+                for param in self.encoder.blocks[i].parameters():
+                    param.requires_grad = False
+            for param in self.encoder.patch_embed.parameters():
+                param.requires_grad = False
+            logger.info(f'DINO_Classifier V1.9: Frozen first {freeze_blocks}/{num_blocks} ViT blocks + patch_embed')
 
         self.num_features = self.encoder.num_features  # 768 for ViT-B
         self.img_size = img_size
@@ -410,6 +419,16 @@ class DINO_Patch_Classifier(nn.Module):
         self.grid_size = img_size // self.patch_size  # e.g. 336/14 = 24
         self.num_features = self.encoder.num_features  # 768 for ViT-B
         self.img_size = img_size
+
+        # Handle backbone freezing
+        freeze_backbone = kwargs.pop('freeze_backbone', False)
+        if freeze_backbone:
+            # Freeze ENTIRE backbone
+            for param in self.encoder.parameters():
+                param.requires_grad = False
+            logger.info(f'DINO_Patch_Classifier V2.0: FROZEN ENTIRE backbone (all blocks)')
+        else:
+            logger.info(f'DINO_Patch_Classifier V2.0: All backbone blocks trainable')
 
         # ===================================================================
         # Pooling: treat patch tokens as 2D feature map

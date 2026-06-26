@@ -84,6 +84,7 @@ def main():
     parser.add_argument("--model_is_feat", type=bool, default=False, help="Whether the model outputs features instead of logits")
     parser.add_argument("--model_neck", type=str, default="bnneck", help="Type of neck layer used after the encoder")
     parser.add_argument("--model_resume", type=str, default=None, help="Path to resume model checkpoint (if any)")
+    parser.add_argument("--freeze_backbone", action='store_true', default=False, help="Freeze backbone, only train head/prototype layers")
 
     # Optimizer configuration
     parser.add_argument("--optimizer_name", type=str, default="Adam", help="Optimizer type")
@@ -148,7 +149,8 @@ def main():
         pretrained=args.model_pretrained,
         is_feat=args.model_is_feat,
         neck=args.model_neck,
-        img_size=args.image_size
+        img_size=args.image_size,
+        freeze_backbone=args.freeze_backbone
     )
 
     # Build nested optimizer configuration (args.optimizer)
