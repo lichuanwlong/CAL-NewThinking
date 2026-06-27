@@ -46,6 +46,18 @@ class CAL_OWDFA(SLModel):
         logger.info(f"Estimation enabled (est_k): {self.enable_proto_pruning}")
         logger.info(f"Configured model_num_classes: {args.model_num_classes}")
 
+        # 5) V2.1: Soft Teacher + EMA Prototype
+        # Teacher temperature schedule: start high (soft) → end at teacher_temp (sharp)
+        self.teacher_temp_start = getattr(args, 'teacher_temp_start', None)
+        if self.teacher_temp_start is None:
+            self.teacher_temp_start = self.teacher_temp  # default: no schedule
+        logger.info(f"Teacher temp schedule: {self.teacher_temp_start} → {self.teacher_temp}")
+
+        # EMA prototype momentum (0 = disabled, 0.99 = slow update)
+        self.ema_proto_momentum = getattr(args, 'ema_proto_momentum', 0.0)
+        logger.info(f"EMA prototype momentum: {self.ema_proto_momentum}")
+        self._ema_proto_initialized = False
+
     
     # Return the list of loss names used during training.
     def get_loss_names(self):
@@ -149,6 +161,24 @@ class CAL_OWDFA(SLModel):
             'diag/novel_conf': mean_novel_conf if not np.isnan(mean_novel_conf) else 0.0,
             'diag/conf_gap': conf_gap if not np.isnan(conf_gap) else 0.0,
         }
+
+        # V2.1: Confidence distribution statistics (histogram percentiles)
+        if known_mask.any():
+            k_conf = y_conf[known_mask]
+            diag['diag/known_conf_p25'] = float(np.percentile(k_conf, 25))
+            diag['diag/known_conf_p50'] = float(np.percentile(k_conf, 50))
+            diag['diag/known_conf_p75'] = float(np.percentile(k_conf, 75))
+        if novel_mask.any():
+            n_conf = y_conf[novel_mask]
+            diag['diag/novel_conf_p25'] = float(np.percentile(n_conf, 25))
+            diag['diag/novel_conf_p50'] = float(np.percentile(n_conf, 50))
+            diag['diag/novel_conf_p75'] = float(np.percentile(n_conf, 75))
+            # Overlap metric: fraction of novel samples with conf > known median
+            if known_mask.any():
+                known_median = np.median(y_conf[known_mask])
+                novel_above_known_median = float((n_conf > known_median).mean())
+                diag['diag/novel_above_known_median'] = novel_above_known_median
+
         self.log_dict(diag, on_epoch=True)
 
         logger.info(
@@ -359,12 +389,30 @@ class CAL_OWDFA(SLModel):
         self._log_epoch_losses()
         self._update_adaptive_thresholds()
         self._maybe_merge_prototypes_end_of_epoch()
+        self._update_ema_prototypes()
+        # Log current teacher temperature
+        current_tt = self._get_current_teacher_temp(self.current_epoch)
+        self.log('teacher_temp_current', current_tt, prog_bar=True)
 
 
+
+    def _get_current_teacher_temp(self, epoch):
+        """Soft Teacher: linearly anneal teacher_temp from start to final.
+        Early epochs: high temp → soft distribution → less overconfident guidance
+        Later epochs: low temp → sharp distribution → confident guidance
+        """
+        if self.teacher_temp_start == self.teacher_temp:
+            return self.teacher_temp
+        progress = min(epoch / max(self.max_epochs * 0.5, 1), 1.0)  # anneal over first half
+        current_temp = self.teacher_temp_start + (self.teacher_temp - self.teacher_temp_start) * progress
+        return current_temp
 
     def ccr_loss(self, weak_output, strong_output, epoch, wmin=0.2, gamma_max=1): 
 
-        probs      = F.softmax(weak_output / self.teacher_temp, dim=-1)
+        # V2.1: Soft Teacher - use scheduled temperature
+        current_teacher_temp = self._get_current_teacher_temp(epoch)
+
+        probs      = F.softmax(weak_output / current_teacher_temp, dim=-1)
         max_probs, _ = probs.max(dim=-1)                # [B]
 
         lambda_t= (epoch+1) / self.max_epochs
@@ -372,7 +420,7 @@ class CAL_OWDFA(SLModel):
 
         weight = weight.detach()
 
-        teacher_logits_sel = weak_output / self.teacher_temp      
+        teacher_logits_sel = weak_output / current_teacher_temp
         teacher_probs      = F.softmax(teacher_logits_sel, dim=-1).detach()  # [M, C]
 
         student_logits_sel = strong_output / self.student_temp
@@ -516,6 +564,40 @@ class CAL_OWDFA(SLModel):
 
 
     
+    def _update_ema_prototypes(self):
+        """V2.1: EMA Prototype update.
+        After each epoch, smoothly update prototype parameters:
+            proto = momentum * proto + (1 - momentum) * proto
+        This prevents prototypes from being pulled too aggressively by
+        incorrect pseudo-labels, which is the key failure mode for ViT.
+        """
+        if self.ema_proto_momentum <= 0:
+            return
+
+        proto_param = self._get_proto_param()
+        if proto_param is None:
+            return
+
+        if not self._ema_proto_initialized:
+            # Initialize EMA buffer with current prototype values
+            self._ema_proto_buffer = proto_param[:self.encoder.valid_proto_num].detach().clone()
+            self._ema_proto_initialized = True
+            return
+
+        # EMA update: buffer = m * buffer + (1-m) * current
+        current_proto = proto_param[:self.encoder.valid_proto_num].detach()
+        with torch.no_grad():
+            self._ema_proto_buffer.mul_(self.ema_proto_momentum).add_(
+                current_proto, alpha=1.0 - self.ema_proto_momentum
+            )
+            # Write EMA values back to prototype parameter
+            proto_param[:self.encoder.valid_proto_num].copy_(self._ema_proto_buffer)
+
+        logger.info(
+            f"[EMA Proto] momentum={self.ema_proto_momentum}, "
+            f"proto_norm={self._ema_proto_buffer.norm(dim=1).mean():.4f}"
+        )
+
     def _collect_epoch_logits(self):
         if len(self.logits_cache) == 0:
             return None

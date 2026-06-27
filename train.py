@@ -113,6 +113,10 @@ def main():
     parser.add_argument("--eval_only", action="store_true", help="Only run evaluation on the test set")
     parser.add_argument("--eval_ckpt", type=str, default=None, help="Path to checkpoint for evaluation")
 
+    # V2.1: Soft Teacher + EMA Prototype
+    parser.add_argument("--teacher_temp_start", type=float, default=None, help="Starting teacher temperature (for soft teacher schedule). Default: same as teacher_temp (no schedule)")
+    parser.add_argument("--ema_proto_momentum", type=float, default=0.0, help="EMA momentum for prototype update (0=disabled, 0.99=slow update)")
+
     args = parser.parse_args()
 
     # ---------------------------------------------------------
