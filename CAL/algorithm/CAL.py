@@ -6,7 +6,7 @@ import numpy as np
 
 from loguru import logger
 from CAL.algorithm.sl import SLModel
-from CAL.utils import AverageMeter, update_meter, gather_tensor, val_stat
+from CAL.utils import AverageMeter, update_meter
 
 
 class CAL_OWDFA(SLModel):
@@ -46,18 +46,6 @@ class CAL_OWDFA(SLModel):
         logger.info(f"Estimation enabled (est_k): {self.enable_proto_pruning}")
         logger.info(f"Configured model_num_classes: {args.model_num_classes}")
 
-        # 5) V2.1: Soft Teacher + EMA Prototype
-        # Teacher temperature schedule: start high (soft) → end at teacher_temp (sharp)
-        self.teacher_temp_start = getattr(args, 'teacher_temp_start', None)
-        if self.teacher_temp_start is None:
-            self.teacher_temp_start = self.teacher_temp  # default: no schedule
-        logger.info(f"Teacher temp schedule: {self.teacher_temp_start} → {self.teacher_temp}")
-
-        # EMA prototype momentum (0 = disabled, 0.99 = slow update)
-        self.ema_proto_momentum = getattr(args, 'ema_proto_momentum', 0.0)
-        logger.info(f"EMA prototype momentum: {self.ema_proto_momentum}")
-        self._ema_proto_initialized = False
-
     
     # Return the list of loss names used during training.
     def get_loss_names(self):
@@ -67,8 +55,6 @@ class CAL_OWDFA(SLModel):
             'regularization_loss',
             'acr_loss',
             'ccr_loss',
-            'scene_aux_loss',
-            'orth_loss',
         ]
         return loss_name
     
@@ -81,129 +67,6 @@ class CAL_OWDFA(SLModel):
         self._cnt_novel      = 0
         self.train_losses = {loss: AverageMeter(loss, ':.2f') for loss in self.get_loss_names()}
 
-    # -----------------------------------------------------------------
-    # Diagnostic metrics: feat_norm, proto_norm, known_conf, novel_conf
-    # Logged per validation epoch for training dynamics analysis.
-    # -----------------------------------------------------------------
-    def on_validation_epoch_start(self):
-        # Call parent to initialize standard val outputs
-        super().on_validation_epoch_start()
-        # Add diagnostic accumulators
-        self.val_step_outputs['feat_norms'] = []
-
-    def validation_step(self, batch, batch_idx):
-        images = batch['image']
-        targets = batch['target']
-
-        # Get features for norm computation
-        feat = self.encoder.forward_features(images)
-        # Handle both single-tensor and tuple returns
-        if isinstance(feat, tuple):
-            feat_for_norm = feat[0]
-        else:
-            feat_for_norm = feat
-        feat_norm = feat_for_norm.norm(dim=1).detach()
-        self.val_step_outputs['feat_norms'].extend(feat_norm)
-
-        # Get logits for confidence computation
-        output = self.encoder(images)
-        prob = F.softmax(output, dim=1)
-        conf, pred = prob.max(1)
-
-        self.val_step_outputs['preds'].extend(pred)
-        self.val_step_outputs['label'].extend(targets)
-        self.val_step_outputs['conf'].extend(conf)
-        return pred
-
-    def on_validation_epoch_end(self):
-        logger.info(f'Epoch-{self.current_epoch} validation finished')
-
-        y_pred = gather_tensor(self.val_step_outputs['preds'], dist_=False, to_numpy=True).astype(int)
-        y_label = gather_tensor(self.val_step_outputs['label'], dist_=False, to_numpy=True).astype(int)
-        y_conf = gather_tensor(self.val_step_outputs['conf'], dist_=False, to_numpy=True)
-        y_feat_norm = gather_tensor(self.val_step_outputs['feat_norms'], dist_=False, to_numpy=True)
-
-        results = val_stat(y_pred, y_label, y_conf, self.num_known)
-        self.log_dict(results, on_epoch=True)
-        logger.info(f"val_stat: {results}")
-
-        # =============================================================
-        # Diagnostic metrics
-        # =============================================================
-        # (1) Feature norm: mean L2 norm of features
-        mean_feat_norm = float(np.mean(y_feat_norm))
-
-        # (2) Prototype norm: mean L2 norm of prototype vectors
-        proto_param = self._get_proto_param()
-        if proto_param is not None:
-            proto_norms = proto_param.detach().norm(dim=1)
-            mean_proto_norm = float(proto_norms.mean().item())
-        else:
-            mean_proto_norm = 0.0
-
-        # (3-4) Confidence: separate known vs novel
-        known_mask = y_label < self.num_known
-        novel_mask = ~known_mask
-        known_num = int(known_mask.sum())
-        novel_num = int(novel_mask.sum())
-        label_min = int(y_label.min()) if len(y_label) > 0 else -1
-        label_max = int(y_label.max()) if len(y_label) > 0 else -1
-
-        mean_known_conf = float(np.mean(y_conf[known_mask])) if known_mask.any() else float('nan')
-        mean_novel_conf = float(np.mean(y_conf[novel_mask])) if novel_mask.any() else float('nan')
-        conf_gap = (mean_known_conf - mean_novel_conf) if not (np.isnan(mean_known_conf) or np.isnan(mean_novel_conf)) else float('nan')
-
-        # Log all diagnostic metrics
-        diag = {
-            'diag/feat_norm': mean_feat_norm,
-            'diag/proto_norm': mean_proto_norm,
-            'diag/known_conf': mean_known_conf if not np.isnan(mean_known_conf) else 0.0,
-            'diag/novel_conf': mean_novel_conf if not np.isnan(mean_novel_conf) else 0.0,
-            'diag/conf_gap': conf_gap if not np.isnan(conf_gap) else 0.0,
-        }
-
-        # V2.1: Confidence distribution statistics (histogram percentiles)
-        if known_mask.any():
-            k_conf = y_conf[known_mask]
-            diag['diag/known_conf_p25'] = float(np.percentile(k_conf, 25))
-            diag['diag/known_conf_p50'] = float(np.percentile(k_conf, 50))
-            diag['diag/known_conf_p75'] = float(np.percentile(k_conf, 75))
-        if novel_mask.any():
-            n_conf = y_conf[novel_mask]
-            diag['diag/novel_conf_p25'] = float(np.percentile(n_conf, 25))
-            diag['diag/novel_conf_p50'] = float(np.percentile(n_conf, 50))
-            diag['diag/novel_conf_p75'] = float(np.percentile(n_conf, 75))
-            # Overlap metric: fraction of novel samples with conf > known median
-            if known_mask.any():
-                known_median = np.median(y_conf[known_mask])
-                novel_above_known_median = float((n_conf > known_median).mean())
-                diag['diag/novel_above_known_median'] = novel_above_known_median
-
-        self.log_dict(diag, on_epoch=True)
-
-        logger.info(
-            f"[Diagnostic] label_range=[{label_min},{label_max}], "
-            f"known_num={known_num}, novel_num={novel_num}, "
-            f"feat_norm={mean_feat_norm:.4f}, proto_norm={mean_proto_norm:.4f}, "
-            f"known_conf={mean_known_conf:.4f}, novel_conf={mean_novel_conf:.4f}, "
-            f"conf_gap={conf_gap:.4f}"
-        )
-
-        try:
-            if self.args.use_wandb:
-                wandb.log(diag, step=self.current_epoch)
-        except:
-            pass
-
-    def _get_proto_param(self):
-        """Get the prototype parameter tensor from the encoder."""
-        if hasattr(self.encoder, 'identity_fc'):
-            return self.encoder.identity_fc[:self.encoder.valid_proto_num]
-        elif hasattr(self.encoder, 'sem_fc'):
-            return self.encoder.sem_fc[:self.encoder.valid_proto_num]
-        elif hasattr(self.encoder, 'fc2'):
-            return self.encoder.fc2[:self.encoder.valid_proto_num]
-        return None
 
     def training_step(self, batch, batch_idx):
 
@@ -262,9 +125,7 @@ class CAL_OWDFA(SLModel):
             # Standard cross-entropy loss
             sup_logits = torch.cat([labeled_v1_logits, labeled_v2_logits], dim=0)
             sup_labels = torch.cat([targets[labeled_mask]] * 2, dim=0)
-            # V1.4: cls_loss = F.cross_entropy(sup_logits, sup_labels)
-            # V1.5: label_smoothing=0.1 → less overconfident → better novel detection
-            cls_loss = F.cross_entropy(sup_logits, sup_labels, label_smoothing=0.1)
+            cls_loss = F.cross_entropy(sup_logits, sup_labels)
         else:
             cls_loss = torch.tensor(0.0, device=self.device)
 
@@ -317,65 +178,17 @@ class CAL_OWDFA(SLModel):
 
                 logits_valid = logits_u[valid_mask]
                 targets_valid = pseudo_targets[valid_mask]
-                # V1.4: acr_loss = F.cross_entropy(logits_valid, targets_valid)
-                # V1.5: label_smoothing=0.1 for pseudo labels too
-                acr_loss = F.cross_entropy(logits_valid, targets_valid, label_smoothing=0.1)
+                acr_loss = F.cross_entropy(logits_valid, targets_valid)
 
-
-        # ============================================================
-        # (5) V1.9: Scene branch auxiliary loss
-        #   - Scene branch also learns from labeled data
-        #   - Helps scene branch capture background context
-        # ============================================================
-        scene_aux_loss = torch.tensor(0.0, device=self.device)
-        has_scene_branch = hasattr(self.encoder, 'get_scene_logits') and callable(self.encoder.get_scene_logits)
-
-        if has_scene_branch and torch.any(labeled_mask):
-            # Get scene branch logits for weak view
-            scene_logits_weak = self.encoder.get_scene_logits(images[0])
-            scene_labeled_logits = scene_logits_weak[labeled_mask] / self.student_temp
-            scene_labeled_targets = targets[labeled_mask]
-            scene_aux_loss = F.cross_entropy(scene_labeled_logits, scene_labeled_targets, label_smoothing=0.1)
-
-        # ============================================================
-        # (6) V1.9: Orthogonal constraint loss
-        #   - Force scene and identity features to be independent
-        #   - L_orth = ||feat_scene^T @ feat_identity||_F^2
-        #   - Ramp up weight over first 10 epochs
-        # ============================================================
-        orth_loss = torch.tensor(0.0, device=self.device)
-        has_orth = hasattr(self.encoder, 'get_raw_features') and callable(self.encoder.get_raw_features)
-
-        if has_orth:
-            # Get raw features (before BNNeck)
-            raw_scene, raw_identity = self.encoder.get_raw_features(images[0])
-
-            # Normalize features
-            raw_scene_norm = F.normalize(raw_scene, p=2, dim=1)
-            raw_identity_norm = F.normalize(raw_identity, p=2, dim=1)
-
-            # Orthogonal loss: cosine similarity should be close to 0
-            # L_orth = mean((feat_scene · feat_identity)^2)
-            cos_sim = (raw_scene_norm * raw_identity_norm).sum(dim=1)
-            orth_loss = (cos_sim ** 2).mean()
 
         # Total loss
-        scene_aux_weight = 0.3
-        # Ramp up orth loss weight: 0 → 0.5 over first 10 epochs
-        orth_weight = min(self.current_epoch / 10.0, 1.0) * 0.5
-
-        total_loss = (cls_loss + regularization_loss + acr_loss
-                      + self.ccr_weight * ccr_loss
-                      + scene_aux_weight * scene_aux_loss
-                      + orth_weight * orth_loss)
+        total_loss = cls_loss + regularization_loss + acr_loss + self.ccr_weight * ccr_loss
 
         loss_map['total_loss'] = total_loss
         loss_map['cls_loss'] = cls_loss
         loss_map['regularization_loss'] = regularization_loss
         loss_map['acr_loss'] = acr_loss
         loss_map['ccr_loss'] = ccr_loss
-        loss_map['scene_aux_loss'] = scene_aux_loss
-        loss_map['orth_loss'] = orth_loss
 
         for key, value in loss_map.items():
             update_meter(
@@ -389,30 +202,12 @@ class CAL_OWDFA(SLModel):
         self._log_epoch_losses()
         self._update_adaptive_thresholds()
         self._maybe_merge_prototypes_end_of_epoch()
-        self._update_ema_prototypes()
-        # Log current teacher temperature
-        current_tt = self._get_current_teacher_temp(self.current_epoch)
-        self.log('teacher_temp_current', current_tt, prog_bar=True)
 
 
-
-    def _get_current_teacher_temp(self, epoch):
-        """Soft Teacher: linearly anneal teacher_temp from start to final.
-        Early epochs: high temp → soft distribution → less overconfident guidance
-        Later epochs: low temp → sharp distribution → confident guidance
-        """
-        if self.teacher_temp_start == self.teacher_temp:
-            return self.teacher_temp
-        progress = min(epoch / max(self.max_epochs * 0.5, 1), 1.0)  # anneal over first half
-        current_temp = self.teacher_temp_start + (self.teacher_temp - self.teacher_temp_start) * progress
-        return current_temp
 
     def ccr_loss(self, weak_output, strong_output, epoch, wmin=0.2, gamma_max=1): 
 
-        # V2.1: Soft Teacher - use scheduled temperature
-        current_teacher_temp = self._get_current_teacher_temp(epoch)
-
-        probs      = F.softmax(weak_output / current_teacher_temp, dim=-1)
+        probs      = F.softmax(weak_output / self.teacher_temp, dim=-1)
         max_probs, _ = probs.max(dim=-1)                # [B]
 
         lambda_t= (epoch+1) / self.max_epochs
@@ -420,7 +215,7 @@ class CAL_OWDFA(SLModel):
 
         weight = weight.detach()
 
-        teacher_logits_sel = weak_output / current_teacher_temp
+        teacher_logits_sel = weak_output / self.teacher_temp      
         teacher_probs      = F.softmax(teacher_logits_sel, dim=-1).detach()  # [M, C]
 
         student_logits_sel = strong_output / self.student_temp
@@ -495,24 +290,15 @@ class CAL_OWDFA(SLModel):
             if all_logits is None:
                 return
 
-            # V1.9 compatibility: use identity_fc as primary prototype (V1.9 uses identity_fc/scene_fc)
-            # V1.7/V1.8 used sem_fc, V1.5/V1.6 used fc2
-            if hasattr(self.encoder, 'identity_fc'):
-                proto_param = self.encoder.identity_fc
-            elif hasattr(self.encoder, 'sem_fc'):
-                proto_param = self.encoder.sem_fc
-            else:
-                proto_param = self.encoder.fc2
-
             # Analyze prototype usage statistics
-            proto_weight = proto_param[: self.encoder.valid_proto_num].detach()
+            proto_weight = self.encoder.fc2[: self.encoder.valid_proto_num].detach()
             usage_count = self._analyze_prototypes_from_logits(
                 all_logits.detach(),
                 proto_weight,
                 epoch=self.current_epoch,
             )
 
-            logger.info(f"Before merging: proto shape = {proto_param.shape}")
+            logger.info(f"Before merging: fc2 shape = {self.encoder.fc2.shape}")
 
             # Merge unlabeled prototypes (keep known prototypes untouched)
             new_fc2 = self._merge_unlabeled_prototypes(
@@ -526,35 +312,9 @@ class CAL_OWDFA(SLModel):
             new_num = new_fc2.shape[0]
             if new_num < self.encoder.valid_proto_num:
                 with torch.no_grad():
-                    proto_param[:new_num].copy_(new_fc2)
-                    proto_param[new_num:self.encoder.valid_proto_num].zero_()
+                    self.encoder.fc2[:new_num].copy_(new_fc2)
+                    self.encoder.fc2[new_num:self.encoder.valid_proto_num].zero_()
                     self.encoder.valid_proto_num = new_num
-                    # V1.9: also update scene_fc prototypes
-                    if hasattr(self.encoder, 'scene_fc'):
-                        scene_proto = self.encoder.scene_fc[:self.encoder.valid_proto_num].detach()
-                        scene_new = self._merge_unlabeled_prototypes(
-                            fc_weight=scene_proto,
-                            usage_count=usage_count,
-                            num_known_protos=self.num_known,
-                            unlabeled_usage_coverage=self.unlabeled_usage_coverage,
-                        )
-                        scene_new_num = scene_new.shape[0]
-                        if scene_new_num < self.encoder.valid_proto_num:
-                            self.encoder.scene_fc[:scene_new_num].copy_(scene_new)
-                            self.encoder.scene_fc[scene_new_num:self.encoder.valid_proto_num].zero_()
-                    # V1.7/V1.8: also update freq_fc prototypes
-                    elif hasattr(self.encoder, 'freq_fc'):
-                        freq_proto = self.encoder.freq_fc[:self.encoder.valid_proto_num].detach()
-                        freq_new = self._merge_unlabeled_prototypes(
-                            fc_weight=freq_proto,
-                            usage_count=usage_count,
-                            num_known_protos=self.num_known,
-                            unlabeled_usage_coverage=self.unlabeled_usage_coverage,
-                        )
-                        freq_new_num = freq_new.shape[0]
-                        if freq_new_num < self.encoder.valid_proto_num:
-                            self.encoder.freq_fc[:freq_new_num].copy_(freq_new)
-                            self.encoder.freq_fc[freq_new_num:self.encoder.valid_proto_num].zero_()
 
             logger.info(f"After merging: valid prototypes = {self.encoder.valid_proto_num}")
 
@@ -564,40 +324,6 @@ class CAL_OWDFA(SLModel):
 
 
     
-    def _update_ema_prototypes(self):
-        """V2.1: EMA Prototype update.
-        After each epoch, smoothly update prototype parameters:
-            proto = momentum * proto + (1 - momentum) * proto
-        This prevents prototypes from being pulled too aggressively by
-        incorrect pseudo-labels, which is the key failure mode for ViT.
-        """
-        if self.ema_proto_momentum <= 0:
-            return
-
-        proto_param = self._get_proto_param()
-        if proto_param is None:
-            return
-
-        if not self._ema_proto_initialized:
-            # Initialize EMA buffer with current prototype values
-            self._ema_proto_buffer = proto_param[:self.encoder.valid_proto_num].detach().clone()
-            self._ema_proto_initialized = True
-            return
-
-        # EMA update: buffer = m * buffer + (1-m) * current
-        current_proto = proto_param[:self.encoder.valid_proto_num].detach()
-        with torch.no_grad():
-            self._ema_proto_buffer.mul_(self.ema_proto_momentum).add_(
-                current_proto, alpha=1.0 - self.ema_proto_momentum
-            )
-            # Write EMA values back to prototype parameter
-            proto_param[:self.encoder.valid_proto_num].copy_(self._ema_proto_buffer)
-
-        logger.info(
-            f"[EMA Proto] momentum={self.ema_proto_momentum}, "
-            f"proto_norm={self._ema_proto_buffer.norm(dim=1).mean():.4f}"
-        )
-
     def _collect_epoch_logits(self):
         if len(self.logits_cache) == 0:
             return None

@@ -73,43 +73,30 @@ class CAL_Classifier(nn.Module):
         self.is_feat = is_feat
         self.neck = neck
 
-        # Create backbone with pretrained weights
-        freeze_backbone = kwargs.pop('freeze_backbone', False)
-        backbone_kwargs = {k: v for k, v in kwargs.items() if k not in ('img_size', 'freeze_backbone')}
+        # 先创建不带预训练权重的模型
+        # 移除 img_size 参数，避免为 ResNet 等 CNN 传入不支持的参数
+        backbone_kwargs = {k: v for k, v in kwargs.items() if k != 'img_size'}
+        self.encoder = MODEL_DICTS[encoder](pretrained=False, **backbone_kwargs)
         
-        if pretrained:
-            # For non-ResNet models, use timm's pretrained loading (auto-download)
-            if encoder != 'resnet50':
-                self.encoder = timm.create_model(encoder, pretrained=True, **backbone_kwargs)
-                logger.info(f'Loaded pretrained {encoder} from timm')
-            elif os.path.exists(PRETRAINED_WEIGHTS_PATH):
-                # ResNet50: load from local safetensors
-                self.encoder = MODEL_DICTS[encoder](pretrained=False, **backbone_kwargs)
-                logger.info(f'Loading pretrained weights from {PRETRAINED_WEIGHTS_PATH}')
-                state_dict = load_file(PRETRAINED_WEIGHTS_PATH)
-                new_state_dict = {}
-                for k, v in state_dict.items():
-                    if k.startswith('encoder.'):
-                        new_state_dict[k[8:]] = v
-                    else:
-                        new_state_dict[k] = v
-                self.encoder.load_state_dict(new_state_dict, strict=False)
-                logger.info('Pretrained weights loaded successfully!')
-            else:
-                self.encoder = MODEL_DICTS[encoder](pretrained=False, **backbone_kwargs)
-                logger.warning(f'Pretrained weights not found at {PRETRAINED_WEIGHTS_PATH}, using random initialization')
-        else:
-            self.encoder = MODEL_DICTS[encoder](pretrained=False, **backbone_kwargs)
+        # 如果需要预训练权重，从本地文件加载
+        if pretrained and os.path.exists(PRETRAINED_WEIGHTS_PATH):
+            logger.info(f'Loading pretrained weights from {PRETRAINED_WEIGHTS_PATH}')
+            state_dict = load_file(PRETRAINED_WEIGHTS_PATH)
+            # 移除 'encoder.' 前缀（如果存在）
+            new_state_dict = {}
+            for k, v in state_dict.items():
+                if k.startswith('encoder.'):
+                    new_state_dict[k[8:]] = v
+                else:
+                    new_state_dict[k] = v
+            self.encoder.load_state_dict(new_state_dict, strict=False)
+            logger.info('Pretrained weights loaded successfully!')
+        elif pretrained:
+            logger.warning(f'Pretrained weights not found at {PRETRAINED_WEIGHTS_PATH}, using random initialization')
 
         self.fft_attn_module = DCTAttention(in_channels=3)
         for k, v in kwargs.items():
             setattr(self, k, v)
-
-        # Freeze backbone if requested (only train head/prototype/DCT layers)
-        if freeze_backbone:
-            for param in self.encoder.parameters():
-                param.requires_grad = False
-            logger.info(f'CAL_Classifier: FROZEN ENTIRE backbone ({encoder})')
 
         if hasattr(self.encoder, 'get_classifier'):
             self.num_features = self.encoder.get_classifier().in_features

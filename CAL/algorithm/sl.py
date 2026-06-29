@@ -31,51 +31,33 @@ class SLModel(pl.LightningModule):
         is_vit = hasattr(self.encoder, 'encoder') and hasattr(self.encoder.encoder, 'blocks')
         
         if is_vit:
-            # V1.9: Separate parameters: ViT backbone vs scene/identity branches
+            # Separate parameters: ViT backbone vs new layers
             vit_params = []
-            scene_params = []
-            identity_params = []
-            other_params = []
-
+            new_params = []
+            vit_param_names = []
+            
             for name, param in self.encoder.named_parameters():
                 if not param.requires_grad:
                     continue
                 if 'encoder.' in name:  # ViT backbone params (only unfrozen ones)
                     vit_params.append(param)
-                elif 'scene_' in name or 'scene_extractor' in name:
-                    # V1.9: Scene branch
-                    scene_params.append(param)
-                elif 'identity_' in name or 'identity_extractor' in name:
-                    # V1.9: Identity branch
-                    identity_params.append(param)
-                else:  # Other new layers
-                    other_params.append(param)
-
-            backbone_lr = getattr(self.args.optimizer.params, 'lr', 5e-5) * 0.3
+                    vit_param_names.append(name)
+                else:  # New layers: projection, fc2, bottleneck, fft_attn, etc.
+                    new_params.append(param)
+            
+            backbone_lr = getattr(self.args.optimizer.params, 'lr', 5e-5) * 0.3  # V1.5: 0.3 of head LR (was 0.2)
             head_lr = getattr(self.args.optimizer.params, 'lr', 5e-5)
-
+            
             param_groups = [
                 {'params': vit_params, 'lr': backbone_lr, 'name': 'vit_backbone'},
+                {'params': new_params, 'lr': head_lr, 'name': 'new_layers'},
             ]
-
-            if scene_params:
-                param_groups.append({'params': scene_params, 'lr': head_lr, 'name': 'scene_branch'})
-            if identity_params:
-                param_groups.append({'params': identity_params, 'lr': head_lr, 'name': 'identity_branch'})
-            if other_params:
-                param_groups.append({'params': other_params, 'lr': head_lr, 'name': 'other_layers'})
-
+            
             optimizer = optimizers.__dict__[self.args.optimizer.name](
                 param_groups, **{k: v for k, v in vars(self.args.optimizer.params).items() if k != 'lr'})
-
-            lr_info = (f'Differential LR: vit_backbone={backbone_lr:.2e} ({len(vit_params)} params)')
-            if scene_params:
-                lr_info += f', scene={head_lr:.2e} ({len(scene_params)} params)'
-            if identity_params:
-                lr_info += f', identity={head_lr:.2e} ({len(identity_params)} params)'
-            if other_params:
-                lr_info += f', other={head_lr:.2e} ({len(other_params)} params)'
-            logger.info(lr_info)
+            
+            logger.info(f'Differential LR: vit_backbone={backbone_lr:.2e} ({len(vit_params)} params), '
+                       f'new_layers={head_lr:.2e} ({len(new_params)} params)')
         else:
             optimizer = optimizers.__dict__[self.args.optimizer.name](
                 self.encoder.parameters(), **vars(self.args.optimizer.params))
@@ -150,12 +132,7 @@ class SLModel(pl.LightningModule):
 
     def predict_step(self, batch, batch_idx):
         images = batch['image']
-        result = self.encoder.forward_features(images)
-        # Handle both single-tensor and tuple returns
-        if isinstance(result, tuple):
-            feature = result[0]
-        else:
-            feature = result
+        feature, _ = self.encoder.forward_features(images)
         feature = feature.detach().cpu().numpy()
 
         return {
