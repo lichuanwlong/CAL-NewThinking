@@ -470,19 +470,24 @@ class DINO_Classifier(nn.Module):
             num_classes=0  # Remove classification head, use as feature extractor
         )
         
-        # --- V1.5: Freeze first 6/12 ViT blocks, unfreeze last 6 for more adaptation capacity ---
-        # V1.4 froze 8/12 → too restrictive, Novel ACC stuck around 0.44
-        # V1.5 freezes 6/12 → more capacity while preserving pretrained features
+        # --- V2.1-Freq-Freeze: Only last 1 ViT block trainable ---
+        # V1.5 froze 6/12 → Novel ACC=0.56, still not enough
+        # Hypothesis: fine-tuning 6 blocks is "over-training" — destroys DINOv2's
+        # pretrained features. DINOv2's features are already excellent; we just need
+        # a light adaptation layer + the freq preprocessor to inject CNN bias.
+        # Strategy: freeze ALL ViT blocks except the LAST one, let freq_preprocessor
+        # and projection head do the heavy lifting.
         num_blocks = len(self.encoder.blocks)
-        freeze_blocks = 6  # freeze first 6 blocks, fine-tune last 6
+        freeze_blocks = num_blocks - 1  # freeze first 11 blocks, only fine-tune last 1
         for i in range(freeze_blocks):
             for param in self.encoder.blocks[i].parameters():
                 param.requires_grad = False
-        # Freeze patch_embed but keep pos_embed trainable (helps with new classification task)
+        # Freeze patch_embed (pos_embed too — keep ViT completely frozen)
         for param in self.encoder.patch_embed.parameters():
             param.requires_grad = False
-        # V1.5: pos_embed is trainable (was frozen in V1.4)
-        logger.info(f'DINO_Classifier V2.0-Freq: Frozen first {freeze_blocks}/{num_blocks} ViT blocks + patch_embed (pos_embed trainable)')
+        if hasattr(self.encoder, 'pos_embed') and self.encoder.pos_embed is not None:
+            self.encoder.pos_embed.requires_grad = False
+        logger.info(f'DINO_Classifier V2.1-Freq-Freeze: Frozen first {freeze_blocks}/{num_blocks} ViT blocks + patch_embed + pos_embed (ONLY last block trainable)')
         
         # DINOv2 feature dimension (768 for vit_base)
         self.num_features = self.encoder.num_features

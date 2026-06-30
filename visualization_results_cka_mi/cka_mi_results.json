@@ -1,0 +1,14 @@
+{
+  "cka": {
+    "resnet_generator": 0.06186415967870413,
+    "resnet_identity": 0.09417506352766472,
+    "dino_generator": 0.05799161426309532,
+    "dino_identity": 0.027655132719775946
+  },
+  "mi": {
+    "resnet_generator": 0.6853887072938013,
+    "resnet_identity": 1.61621044431903,
+    "dino_generator": 0.6512575613318733,
+    "dino_identity": 1.6139497163485133
+  }
+}
