@@ -36,13 +36,13 @@ print(f'--predictor_path={predictor_path}')
 # Protocol 1: Cross-manipulation
 # =============================================================================
 echo "===== Protocol 1: DINOv2 + CAL V2.1-Freq-Freeze ====="
-CUDA_VISIBLE_DEVICES=3 python train.py \
+CUDA_VISIBLE_DEVICES=4 python train.py \
  --model_name DINO_Classifier \
  --model_encoder vit_base_patch14_dinov2 \
  --model_pretrained \
  --model_neck bnneck \
  --image_size 336 \
- --batch_size 32 \
+ --batch_size 16 \
  --epochs 50 \
  --exp_root exp \
  --runner_name OWDFA_CAL \

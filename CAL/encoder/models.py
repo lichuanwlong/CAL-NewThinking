@@ -66,12 +66,16 @@ class CAL_Classifier(nn.Module):
                  is_feat=False,
                  neck='no',
                  pretrained=False,
+                 use_dct_attention=True,
+                 use_freq_preprocessor=False,
                  **kwargs) -> None:
         super().__init__()
         self.num_classes = num_classes
         self.drop_rate = drop_rate
         self.is_feat = is_feat
         self.neck = neck
+        self.use_dct_attention = use_dct_attention
+        self.use_freq_preprocessor = use_freq_preprocessor
 
         # 先创建不带预训练权重的模型
         # 移除 img_size 参数，避免为 ResNet 等 CNN 传入不支持的参数
@@ -94,7 +98,25 @@ class CAL_Classifier(nn.Module):
         elif pretrained:
             logger.warning(f'Pretrained weights not found at {PRETRAINED_WEIGHTS_PATH}, using random initialization')
 
-        self.fft_attn_module = DCTAttention(in_channels=3)
+        # --- DCTAttention: can be disabled for ablation ---
+        if self.use_dct_attention:
+            self.fft_attn_module = DCTAttention(in_channels=3)
+            logger.info('CAL_Classifier: DCTAttention ENABLED')
+        else:
+            self.fft_attn_module = None
+            logger.info('CAL_Classifier: DCTAttention DISABLED (ablation: ResNet bias only, no frequency bias)')
+
+        # --- Frequency Preprocessor: inject CNN-like freq bias before backbone ---
+        if self.use_freq_preprocessor:
+            from .dino_models import FrequencyPreprocessor
+            self.freq_preprocessor = FrequencyPreprocessor(
+                in_channels=3, out_channels=3, img_size=kwargs.get('img_size', 224),
+                use_srm=True, use_dct=True, use_highpass=True,
+            )
+            logger.info('CAL_Classifier: FrequencyPreprocessor ENABLED (SRM+DCT+HighPass)')
+        else:
+            self.freq_preprocessor = None
+
         for k, v in kwargs.items():
             setattr(self, k, v)
 
@@ -125,12 +147,18 @@ class CAL_Classifier(nn.Module):
         return featuremap
 
     def forward_features(self, x):
+        # Optional frequency preprocessor (before backbone)
+        if self.freq_preprocessor is not None:
+            x = self.freq_preprocessor(x)
+
         featuremap = self.encoder.forward_features(x)  # [B, C, H, W]
 
-        fft_attn = self.fft_attn_module(x)  # [B, 1, H, W]
-        if fft_attn.shape[-2:] != featuremap.shape[-2:]:
-            fft_attn = F.interpolate(fft_attn, size=featuremap.shape[-2:], mode='bilinear', align_corners=False)
-        featuremap = featuremap * fft_attn  # 加权融合
+        # Optional DCTAttention (after backbone)
+        if self.fft_attn_module is not None:
+            fft_attn = self.fft_attn_module(x)  # [B, 1, H, W]
+            if fft_attn.shape[-2:] != featuremap.shape[-2:]:
+                fft_attn = F.interpolate(fft_attn, size=featuremap.shape[-2:], mode='bilinear', align_corners=False)
+            featuremap = featuremap * fft_attn  # 加权融合
 
         feature = self.pool(featuremap).flatten(1)
 
