@@ -28,7 +28,7 @@ print(f'--predictor_path={predictor_path}')
 " | tr '\n' ' ')
 
 echo "===== ConvNeXt-V2 + Frequency Preprocessor ====="
-CUDA_VISIBLE_DEVICES=0 python train.py \
+CUDA_VISIBLE_DEVICES=2 python train.py \
  --model_name CAL_Classifier \
  --model_encoder convnextv2_base \
  --model_pretrained \

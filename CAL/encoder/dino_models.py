@@ -429,10 +429,22 @@ class DINO_Classifier(nn.Module):
     """
     Enhanced classifier with DINOv2 ViT backbone for CAL-OWDFA.
     
-    V2.0-Freq: Frequency-domain preprocessing BEFORE ViT patch embedding.
-    Key change: instead of applying frequency attention AFTER ViT (on patch tokens),
-    we preprocess the input image with SRM/DCT/HighPass filters BEFORE it enters
-    the ViT. This injects frequency-domain inductive bias at the earliest stage.
+    Supports two modes (controlled by `use_input_freq` parameter):
+    
+    V2.0-Freq (use_input_freq=True): Input-level frequency preprocessing
+      Image → FrequencyPreprocessor → ViT → Classifier
+      - FrequencyPreprocessor (SRM/DCT/HighPass) BEFORE ViT
+      - Only last ViT block trainable
+    
+    V3.0-DCT (use_input_freq=False): Feature-level DCTAttention (same as ResNet)
+      Image → ViT → DCTAttention → Classifier
+      - DCTAttention on original image, applied to ViT feature
+      - All ViT blocks frozen
+    
+    Structure comparison:
+    - ResNet+DCT: Image → ResNet Backbone → Feature → DCTAttention → Classifier
+    - DINO+DCT:   Image → ViT Backbone → Feature → DCTAttention → Classifier
+    - DINO+Freq:  Image → FreqPreprocessor → ViT → Classifier
     """
     def __init__(self,
                  encoder='vit_base_patch14_dinov2',
@@ -441,26 +453,31 @@ class DINO_Classifier(nn.Module):
                  is_feat=False,
                  neck='no',
                  pretrained=False,
+                 use_input_freq=False,  # True: V2.0-Freq, False: V3.0-DCT
+                 freeze_all_blocks=True,  # True: freeze all ViT blocks, False: keep last block trainable
                  **kwargs) -> None:
         super().__init__()
         self.num_classes = num_classes
         self.drop_rate = drop_rate
         self.is_feat = is_feat
         self.neck = neck
+        self.use_input_freq = use_input_freq
+        self.freeze_all_blocks = freeze_all_blocks
         
         # Extract img_size from kwargs (default 336 for DINOv2, must be multiple of 14)
         img_size = kwargs.pop('img_size', 336)
         
-        # ---- V2.0-Freq: Frequency-domain preprocessing BEFORE ViT ----
-        # This is the key addition: inject CNN-like frequency bias into ViT input
-        self.freq_preprocessor = FrequencyPreprocessor(
-            in_channels=3, 
-            out_channels=3, 
-            img_size=img_size,
-            use_srm=True,
-            use_dct=True,
-            use_highpass=True,
-        )
+        # --- V2.0-Freq: Input-level frequency preprocessing ---
+        if self.use_input_freq:
+            self.freq_preprocessor = FrequencyPreprocessor(
+                in_channels=3, 
+                out_channels=3, 
+                img_size=img_size,
+                use_srm=True,
+                use_dct=True,
+                use_highpass=True,
+            )
+            logger.info(f'DINO_Classifier V2.0-Freq: FrequencyPreprocessor on input (SRM+DCT+HighPass)')
         
         # Create DINOv2 model from timm
         self.encoder = timm.create_model(
@@ -470,37 +487,55 @@ class DINO_Classifier(nn.Module):
             num_classes=0  # Remove classification head, use as feature extractor
         )
         
-        # --- V2.1-Freq-Freeze: Only last 1 ViT block trainable ---
-        # V1.5 froze 6/12 → Novel ACC=0.56, still not enough
-        # Hypothesis: fine-tuning 6 blocks is "over-training" — destroys DINOv2's
-        # pretrained features. DINOv2's features are already excellent; we just need
-        # a light adaptation layer + the freq preprocessor to inject CNN bias.
-        # Strategy: freeze ALL ViT blocks except the LAST one, let freq_preprocessor
-        # and projection head do the heavy lifting.
+        # --- V3.0-DCT: Feature-level DCTAttention (same as ResNet) ---
+        if not self.use_input_freq:
+            from CAL.encoder.models import DCTAttention
+            self.fft_attn_module = DCTAttention(in_channels=3)
+            logger.info(f'DINO_Classifier V3.0-DCT: DCTAttention on ViT feature (same as ResNet)')
+        else:
+            self.fft_attn_module = None
+        
+        # Freeze strategy depends on mode
         num_blocks = len(self.encoder.blocks)
-        freeze_blocks = num_blocks - 1  # freeze first 11 blocks, only fine-tune last 1
-        for i in range(freeze_blocks):
-            for param in self.encoder.blocks[i].parameters():
+        if self.use_input_freq:
+            # V2.0-Freq: freeze first 11 blocks, only last block trainable
+            freeze_blocks = num_blocks - 1
+            for i in range(freeze_blocks):
+                for param in self.encoder.blocks[i].parameters():
+                    param.requires_grad = False
+            # Freeze patch_embed, keep pos_embed trainable
+            for param in self.encoder.patch_embed.parameters():
                 param.requires_grad = False
-        # Freeze patch_embed (pos_embed too — keep ViT completely frozen)
-        for param in self.encoder.patch_embed.parameters():
-            param.requires_grad = False
-        if hasattr(self.encoder, 'pos_embed') and self.encoder.pos_embed is not None:
-            self.encoder.pos_embed.requires_grad = False
-        logger.info(f'DINO_Classifier V2.1-Freq-Freeze: Frozen first {freeze_blocks}/{num_blocks} ViT blocks + patch_embed + pos_embed (ONLY last block trainable)')
+            logger.info(f'DINO_Classifier V2.0-Freq: Frozen first {freeze_blocks}/{num_blocks} ViT blocks + patch_embed (last block trainable)')
+        else:
+            # V3.0-DCT
+            if self.freeze_all_blocks:
+                # Freeze all ViT blocks
+                for i in range(num_blocks):
+                    for param in self.encoder.blocks[i].parameters():
+                        param.requires_grad = False
+                for param in self.encoder.patch_embed.parameters():
+                    param.requires_grad = False
+                if hasattr(self.encoder, 'pos_embed') and self.encoder.pos_embed is not None:
+                    self.encoder.pos_embed.requires_grad = False
+                logger.info(f'DINO_Classifier V3.0-DCT: Frozen all {num_blocks} ViT blocks + patch_embed + pos_embed')
+            else:
+                # V3.0-DCT + last block trainable
+                freeze_blocks = num_blocks - 1
+                for i in range(freeze_blocks):
+                    for param in self.encoder.blocks[i].parameters():
+                        param.requires_grad = False
+                for param in self.encoder.patch_embed.parameters():
+                    param.requires_grad = False
+                logger.info(f'DINO_Classifier V3.0-DCT: Frozen first {freeze_blocks}/{num_blocks} ViT blocks + patch_embed (last block trainable + DCTAttention)')
         
         # DINOv2 feature dimension (768 for vit_base)
         self.num_features = self.encoder.num_features
         self.img_size = img_size
         
-        # Feature projection: CLS token -> feature
-        # Simplified from V1.5: no more dual CLS+spatial, since freq info is now
-        # injected at input level rather than patch-level attention
-        self.projection = nn.Sequential(
-            nn.Linear(self.num_features, self.num_features),
-            nn.LayerNorm(self.num_features),
-            nn.GELU(),
-        )
+        # Pooling to reduce spatial dimensions for DCTAttention
+        # ViT output: [B, num_patches+1, C] -> reshape to [B, C, H', W']
+        self.feat_pool = nn.AdaptiveAvgPool2d((8, 8))  # Match DCTAttention target size
         
         self.dropout = nn.Dropout(drop_rate)
         
@@ -522,10 +557,11 @@ class DINO_Classifier(nn.Module):
             with torch.no_grad():
                 self.fc2.data = F.normalize(self.fc2.data, p=2, dim=1)
             
-            # V1.5: logit_scale=20.0 → higher confidence → more pseudo labels pass gamma threshold
-            self.logit_scale = nn.Parameter(torch.ones(1) * 20.0)  # init=20.0, will be learned
+            # logit_scale=20.0 → higher confidence → more pseudo labels pass gamma threshold
+            self.logit_scale = nn.Parameter(torch.ones(1) * 20.0)
             
-            logger.info(f'DINO_Classifier V1.5: BNNeck + L2 norm + logit_scale=20.0 + freeze 6/12 blocks')
+            mode_str = 'V2.0-Freq' if self.use_input_freq else 'V3.0-DCT'
+            logger.info(f'DINO_Classifier {mode_str}: BNNeck + L2 norm + logit_scale=20.0')
         else:
             self.fc2 = nn.Linear(self.num_features, num_classes)
             
@@ -541,21 +577,45 @@ class DINO_Classifier(nn.Module):
 
     def forward_features(self, x):
         """
-        Extract enhanced features from DINOv2 backbone.
+        Extract features from DINOv2 backbone.
         
-        V2.0-Freq: Frequency preprocessing BEFORE ViT (not after).
-        1. Apply SRM/DCT/HighPass preprocessing to inject frequency info
-        2. Feed enhanced image into ViT
-        3. Use CLS token as feature (freq info is now baked into the image)
+        Two modes:
+        - V2.0-Freq (use_input_freq=True): Image → FreqPreprocessor → ViT → Classifier
+        - V3.0-DCT (use_input_freq=False): Image → ViT → DCTAttention → Classifier
+          (Uses patch tokens reshaped to spatial feature map, NOT just CLS token)
         """
-        # 1. Frequency-domain preprocessing: inject CNN-like bias into input
-        enhanced_x = self.freq_preprocessor(x)  # [B, 3, H, W]
+        x_original = x  # Save original for DCTAttention
         
-        # 2. Forward through ViT encoder
-        cls_token = self.encoder(enhanced_x)  # [B, C] - CLS token
+        # V2.0-Freq: Apply frequency preprocessing before ViT
+        if self.use_input_freq and hasattr(self, 'freq_preprocessor'):
+            x = self.freq_preprocessor(x)  # [B, 3, H, W] enhanced with freq info
         
-        # 3. Project CLS token
-        feature = self.projection(cls_token)  # [B, C]
+        # V3.0-DCT: Need patch tokens for spatial feature reweighting
+        if not self.use_input_freq and self.fft_attn_module is not None:
+            # Forward through ViT, get all tokens (not just CLS)
+            B = x.shape[0]
+            tokens = self.encoder.forward_features(x)  # [B, num_patches+1, C]
+            
+            # Separate CLS token and patch tokens
+            cls_token = tokens[:, 0]  # [B, C]
+            patch_tokens = tokens[:, 1:]  # [B, num_patches, C]
+            
+            # Reshape patch tokens to spatial feature map
+            num_patches = patch_tokens.shape[1]
+            h = w = int(num_patches ** 0.5)  # e.g. 336/14=24 → 24x24
+            featuremap = patch_tokens.reshape(B, h, w, -1).permute(0, 3, 1, 2)  # [B, C, h, w]
+            
+            # Apply DCTAttention (same as ResNet: spatial reweighting)
+            fft_attn = self.fft_attn_module(x_original)  # [B, 1, 8, 8]
+            if fft_attn.shape[-2:] != featuremap.shape[-2:]:
+                fft_attn = F.interpolate(fft_attn, size=featuremap.shape[-2:], mode='bilinear', align_corners=False)
+            featuremap = featuremap * fft_attn  # Spatial reweighting (same as ResNet!)
+            
+            # Pool spatially to get final feature
+            feature = featuremap.mean(dim=[2, 3])  # [B, C] - global average pooling
+        else:
+            # V2.0-Freq: just use CLS token
+            feature = self.encoder(x)  # [B, C]
         
         if self.neck == 'bnneck':
             feature = self.bottleneck(feature)

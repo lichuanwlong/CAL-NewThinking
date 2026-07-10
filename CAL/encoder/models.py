@@ -21,7 +21,10 @@ MODEL_DICTS.update(timm.models.__dict__)
 warnings.filterwarnings("ignore")
 
 # 预训练权重本地路径
-PRETRAINED_WEIGHTS_PATH = os.path.expanduser('~/.cache/torch/hub/checkpoints/models--timm--resnet50.a1_in1k/snapshots/main/model.safetensors')
+PRETRAINED_WEIGHTS_PATHS = {
+    'resnet50': os.path.expanduser('~/.cache/torch/hub/checkpoints/models--timm--resnet50.a1_in1k/snapshots/main/model.safetensors'),
+    'convnextv2_base': os.path.expanduser('~/.cache/huggingface/hub/models--timm--convnextv2_base.fcmae_ft_in22k_in1k/snapshots/9e250ed8f88b436472d2b24af26f82a8aa8c719d/model.safetensors'),
+}
 
 
 def weights_init_kaiming(m):
@@ -79,13 +82,15 @@ class CAL_Classifier(nn.Module):
 
         # 先创建不带预训练权重的模型
         # 移除 img_size 参数，避免为 ResNet 等 CNN 传入不支持的参数
-        backbone_kwargs = {k: v for k, v in kwargs.items() if k != 'img_size'}
+        backbone_kwargs = {k: v for k, v in kwargs.items()
+                          if k not in ('img_size', 'use_input_freq')}
         self.encoder = MODEL_DICTS[encoder](pretrained=False, **backbone_kwargs)
         
         # 如果需要预训练权重，从本地文件加载
-        if pretrained and os.path.exists(PRETRAINED_WEIGHTS_PATH):
-            logger.info(f'Loading pretrained weights from {PRETRAINED_WEIGHTS_PATH}')
-            state_dict = load_file(PRETRAINED_WEIGHTS_PATH)
+        pretrained_path = PRETRAINED_WEIGHTS_PATHS.get(encoder, None)
+        if pretrained and pretrained_path and os.path.exists(pretrained_path):
+            logger.info(f'Loading pretrained weights from {pretrained_path}')
+            state_dict = load_file(pretrained_path)
             # 移除 'encoder.' 前缀（如果存在）
             new_state_dict = {}
             for k, v in state_dict.items():
@@ -96,7 +101,9 @@ class CAL_Classifier(nn.Module):
             self.encoder.load_state_dict(new_state_dict, strict=False)
             logger.info('Pretrained weights loaded successfully!')
         elif pretrained:
-            logger.warning(f'Pretrained weights not found at {PRETRAINED_WEIGHTS_PATH}, using random initialization')
+            # 尝试通过 timm 自动下载
+            logger.warning(f'Local pretrained weights not found for {encoder}, using timm pretrained=True')
+            self.encoder = MODEL_DICTS[encoder](pretrained=True, **backbone_kwargs)
 
         # --- DCTAttention: can be disabled for ablation ---
         if self.use_dct_attention:
@@ -147,15 +154,18 @@ class CAL_Classifier(nn.Module):
         return featuremap
 
     def forward_features(self, x):
+        # Save original input for DCTAttention (which expects raw RGB)
+        x_original = x
+
         # Optional frequency preprocessor (before backbone)
         if self.freq_preprocessor is not None:
             x = self.freq_preprocessor(x)
 
         featuremap = self.encoder.forward_features(x)  # [B, C, H, W]
 
-        # Optional DCTAttention (after backbone)
+        # Optional DCTAttention (after backbone, operates on original RGB)
         if self.fft_attn_module is not None:
-            fft_attn = self.fft_attn_module(x)  # [B, 1, H, W]
+            fft_attn = self.fft_attn_module(x_original)  # [B, 1, H, W]
             if fft_attn.shape[-2:] != featuremap.shape[-2:]:
                 fft_attn = F.interpolate(fft_attn, size=featuremap.shape[-2:], mode='bilinear', align_corners=False)
             featuremap = featuremap * fft_attn  # 加权融合

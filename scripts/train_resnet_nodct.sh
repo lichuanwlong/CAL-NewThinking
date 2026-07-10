@@ -26,13 +26,13 @@ print(f'--predictor_path={predictor_path}')
 " | tr '\n' ' ')
 
 echo "===== ResNet50 WITHOUT DCTAttention ====="
-CUDA_VISIBLE_DEVICES=0 python train.py \
+CUDA_VISIBLE_DEVICES=1 python train.py \
  --model_name CAL_Classifier \
  --model_encoder resnet50 \
  --model_pretrained \
  --model_no_dct_attention \
  --model_neck bnneck \
- --batch_size 64 \
+ --batch_size 32 \
  --epochs 50 \
  --exp_root exp \
  --runner_name OWDFA_CAL \

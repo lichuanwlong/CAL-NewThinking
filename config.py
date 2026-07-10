@@ -3,5 +3,5 @@
 # Then, use different scripts to load machine-specific settings, for example:
 # CONFIG_VALUES=$(python -c "from config_machine1 import dataset_root, predictor_path")
 
-dataset_root = "/home/lichuanlong/OWDFA-CAL/data"
-predictor_path = "/home/lichuanlong/OWDFA-CAL/data/shape_predictor_68_face_landmarks.dat"
+dataset_root = "/data1_hdd/lichuanlong/deepfake40++/OWDFA-CAL/data"
+predictor_path = "/data1_hdd/lichuanlong/deepfake40++/OWDFA-CAL/data/shape_predictor_68_face_landmarks.dat"

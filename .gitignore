@@ -30,3 +30,6 @@ Thumbs.db
 
 # Huggingface cache
 .huggingface/
+
+# Local cache directory
+cache/

@@ -87,6 +87,8 @@ def main():
     parser.add_argument("--model_use_dct_attention", action='store_true', default=True, help="Whether to use DCTAttention module (default: True)")
     parser.add_argument("--model_no_dct_attention", action='store_true', default=False, help="Disable DCTAttention (ablation: test without frequency bias)")
     parser.add_argument("--model_use_freq_preprocessor", action='store_true', default=False, help="Use FrequencyPreprocessor (SRM+DCT+HighPass) before backbone")
+    parser.add_argument("--model_use_input_freq", action='store_true', default=False, help="DINO: use Input-level Freq (V2.0-Freq) instead of Feature-level DCT (V3.0-DCT)")
+    parser.add_argument("--model_unfreeze_last_block", action='store_true', default=False, help="DINO V3.0-DCT: unfreeze last ViT block (default: freeze all)")
 
     # Optimizer configuration
     parser.add_argument("--optimizer_name", type=str, default="Adam", help="Optimizer type")
@@ -154,6 +156,8 @@ def main():
         img_size=args.image_size,
         use_dct_attention=not args.model_no_dct_attention,
         use_freq_preprocessor=args.model_use_freq_preprocessor,
+        use_input_freq=args.model_use_input_freq,  # V2.0-Freq vs V3.0-DCT for DINO
+        freeze_all_blocks=not args.model_unfreeze_last_block,  # DINO V3.0-DCT: freeze all or keep last block
     )
 
     # Build nested optimizer configuration (args.optimizer)
